@@ -11,10 +11,14 @@ on:
         description: Bundle identifier
         required: false
         default: com.claudevision.app
+      runner:
+        description: GitHub macOS runner label
+        required: false
+        default: macos-15
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner }}
     timeout-minutes: 40
     defaults:
       run:
