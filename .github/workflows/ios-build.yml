@@ -11,6 +11,14 @@ on:
         description: Bundle identifier
         required: false
         default: com.claudevision.app
+      meta_app_id:
+        description: Meta app ID (leave empty for glasses Developer Mode)
+        required: false
+        default: ""
+      client_token:
+        description: Meta client token (leave empty for glasses Developer Mode)
+        required: false
+        default: ""
       runner:
         description: GitHub macOS runner label
         required: false
@@ -28,6 +36,9 @@ jobs:
 
       - name: Show toolchain
         run: |
+          ls -d /Applications/Xcode*.app
+          NEWEST=$(ls -d /Applications/Xcode_[0-9]*.app | grep -v -i beta | sort -V | tail -1)
+          sudo xcode-select -s "$NEWEST"
           xcodebuild -version
           swift --version
 
@@ -50,7 +61,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="${{ inputs.team_id }}" \
-            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
+            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}"             META_APP_ID="${{ inputs.meta_app_id }}"             CLIENT_TOKEN="${{ inputs.client_token }}" \
             build 2>&1 | tee build.log | grep -E "error|warning: unre|BUILD|Resolved|Fetching|Compiling|Linking" || true
           test -d build/Build/Products/Release-iphoneos/ClaudeVision.app
 
