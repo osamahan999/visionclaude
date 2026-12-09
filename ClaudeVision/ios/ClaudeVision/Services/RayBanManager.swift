@@ -33,6 +33,8 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var deviceMonitorTask: Task<Void, Never>?
     private var registrationTask: Task<Void, Never>?
     private var isStartingCamera = false
+    private var isWaitingForDevice = false
+    private var noDeviceTimeoutTask: Task<Void, Never>?
 
     private var frameInterval: TimeInterval = 1.0
     private var jpegQuality: CGFloat = 0.5
@@ -102,7 +104,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: - FrameSource Implementation
 
     func start() throws {
-        guard !isRunning, deviceSession == nil else { return }
+        guard !isRunning, deviceSession == nil, !isWaitingForDevice else { return }
 
         let currentState = Wearables.shared.registrationState
         if currentState == .registered {
@@ -124,12 +126,14 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         let selector = AutoDeviceSelector(wearables: wearables)
         self.deviceSelector = selector
 
+        isWaitingForDevice = true
         deviceMonitorTask = Task { @MainActor in
             for await device in selector.activeDeviceStream() {
                 self.hasActiveDevice = device != nil
                 if device != nil {
                     self.glassesName = "Ray-Ban Meta"
                     print("[RayBan] Device active")
+                    self.startSessionIfNeeded()
                 } else {
                     self.glassesName = "No Device"
                     print("[RayBan] No active device")
@@ -137,14 +141,25 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }
 
+        noDeviceTimeoutTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+            guard !Task.isCancelled, self.isWaitingForDevice, self.deviceSession == nil else { return }
+            self.connectionStatus = .error("No glasses found yet. Wear them with the arms open and keep Meta AI running.")
+        }
+    }
+
+    private func startSessionIfNeeded() {
+        guard isWaitingForDevice, deviceSession == nil, let selector = deviceSelector else { return }
+        connectionStatus = .connecting
         do {
-            let session = try wearables.createSession(deviceSelector: selector)
+            let session = try Wearables.shared.createSession(deviceSelector: selector)
             deviceSession = session
             observeSession(session)
             try session.start()
         } catch {
             print("[RayBan] Session error: \(error)")
-            teardown()
+            deviceSession = nil
+            sessionTokens = []
             connectionStatus = .error("Glasses session failed: \(error.localizedDescription)")
         }
     }
@@ -305,6 +320,9 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
         deviceMonitorTask?.cancel()
         deviceMonitorTask = nil
         deviceSelector = nil
+        noDeviceTimeoutTask?.cancel()
+        noDeviceTimeoutTask = nil
+        isWaitingForDevice = false
         isStartingCamera = false
         isRunning = false
         connectionStatus = .disconnected
