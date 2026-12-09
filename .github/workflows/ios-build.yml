@@ -22,7 +22,7 @@ on:
       runner:
         description: GitHub macOS runner label
         required: false
-        default: macos-15
+        default: macos-26
 
 jobs:
   build:
