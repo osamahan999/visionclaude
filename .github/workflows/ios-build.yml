@@ -1,0 +1,70 @@
+name: iOS unsigned IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      team_id:
+        description: Apple Team ID baked into the Meta glasses config
+        required: false
+        default: ""
+      bundle_id:
+        description: Bundle identifier
+        required: false
+        default: com.claudevision.app
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: ClaudeVision/ios
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Generate Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen generate
+
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project ClaudeVision.xcodeproj \
+            -scheme ClaudeVision \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="${{ inputs.team_id }}" \
+            PRODUCT_BUNDLE_IDENTIFIER="${{ inputs.bundle_id }}" \
+            build 2>&1 | tee build.log | grep -E "error|warning: unre|BUILD|Resolved|Fetching|Compiling|Linking" || true
+          test -d build/Build/Products/Release-iphoneos/ClaudeVision.app
+
+      - name: Package IPA
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/ClaudeVision.app Payload/
+          /usr/libexec/PlistBuddy -c "Print :MWDAT" Payload/ClaudeVision.app/Info.plist
+          ls Payload/ClaudeVision.app/Frameworks || true
+          zip -qry VisionClaude.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VisionClaude-ipa
+          path: ClaudeVision/ios/VisionClaude.ipa
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: ClaudeVision/ios/build.log
