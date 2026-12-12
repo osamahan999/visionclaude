@@ -347,7 +347,11 @@ class SessionViewModel: ObservableObject {
             image = cameraManager.consumeFrame()
             source = "iphone"
         case .rayBan:
-            image = rayBanManager.consumeFrame()
+            if let photo = await rayBanManager.capturePhoto() {
+                image = photo
+            } else {
+                image = rayBanManager.consumeFrame()
+            }
             source = "rayban"
         }
 

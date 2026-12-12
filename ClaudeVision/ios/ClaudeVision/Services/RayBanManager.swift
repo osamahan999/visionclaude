@@ -33,6 +33,9 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var deviceMonitorTask: Task<Void, Never>?
     private var registrationTask: Task<Void, Never>?
     private var isStartingCamera = false
+    private var photoContinuation: CheckedContinuation<Data?, Never>?
+    private var photoRequestId = 0
+    private let photoMaxSide: CGFloat = 2048
     private var isWaitingForDevice = false
     private var noDeviceTimeoutTask: Task<Void, Never>?
 
@@ -300,7 +303,58 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }
 
-        streamTokens = [stateToken, frameToken, errorToken]
+        let photoToken = stream.photoDataPublisher.listen { [weak self] photo in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                print("[RayBan] Photo received (\(photo.data.count) bytes)")
+                self.finishPhoto(self.preparePhoto(photo.data))
+            }
+        }
+
+        streamTokens = [stateToken, frameToken, errorToken, photoToken]
+    }
+
+    // MARK: - Still photo
+
+    func capturePhoto(timeout: TimeInterval = 5.0) async -> Data? {
+        guard isRunning, let camera, photoContinuation == nil else { return nil }
+        guard camera.stream.capturePhoto(format: .jpeg) else {
+            print("[RayBan] Photo capture refused")
+            return nil
+        }
+        photoRequestId += 1
+        let requestId = photoRequestId
+        return await withCheckedContinuation { continuation in
+            photoContinuation = continuation
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+                guard let self, self.photoRequestId == requestId else { return }
+                print("[RayBan] Photo capture timed out")
+                self.finishPhoto(nil)
+            }
+        }
+    }
+
+    private func finishPhoto(_ data: Data?) {
+        guard let continuation = photoContinuation else { return }
+        photoContinuation = nil
+        photoRequestId += 1
+        continuation.resume(returning: data)
+    }
+
+    private func preparePhoto(_ data: Data) -> Data {
+        guard let image = UIImage(data: data) else { return data }
+        let longSide = max(image.size.width, image.size.height) * image.scale
+        guard longSide > photoMaxSide else { return data }
+        let ratio = photoMaxSide / longSide
+        let target = CGSize(width: image.size.width * image.scale * ratio,
+                            height: image.size.height * image.scale * ratio)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let resized = UIGraphicsImageRenderer(size: target, format: format).image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.85) ?? data
     }
 
     // MARK: - Stop
@@ -312,6 +366,7 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func teardown() {
+        finishPhoto(nil)
         streamTokens = []
         sessionTokens = []
         camera?.stop()
