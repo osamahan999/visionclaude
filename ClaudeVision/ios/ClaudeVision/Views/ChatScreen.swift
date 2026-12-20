@@ -29,25 +29,15 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 header
 
-                if viewModel.transcript.isEmpty {
+                if viewModel.transcript.isEmpty && viewModel.currentTranscription.isEmpty {
                     emptyState
                 } else {
                     ChatTranscriptView(
                         messages: viewModel.transcript,
                         isThinking: viewModel.isProcessing,
+                        liveText: viewModel.currentTranscription,
                         loadImage: { path in await viewModel.bridge.fetchData(path: path) }
                     )
-                }
-
-                if !viewModel.currentTranscription.isEmpty {
-                    Text(viewModel.currentTranscription)
-                        .font(.system(size: 15))
-                        .italic()
-                        .foregroundStyle(Theme.secondary)
-                        .lineLimit(3)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.horizontal, 20)
-                        .padding(.bottom, 6)
                 }
 
                 if let error = viewModel.errorMessage {

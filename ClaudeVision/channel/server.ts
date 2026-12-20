@@ -16,7 +16,7 @@ import type { ServerWebSocket, Subprocess } from 'bun'
 
 // ── Config ──────────────────────────────────────────────────────────────────
 const PORT = Number(process.env.VISIONCLAUDE_PORT ?? 18790)
-const STATE_DIR = join(homedir(), '.claude', 'channels', 'visionclaude')
+const STATE_DIR = process.env.VISIONCLAUDE_STATE ?? join(homedir(), '.claude', 'channels', 'visionclaude')
 const INBOX_DIR = join(STATE_DIR, 'inbox')
 const OUTBOX_DIR = join(STATE_DIR, 'outbox')
 const WORK_DIR = join(STATE_DIR, 'workspace')
@@ -148,6 +148,7 @@ function remember(conversation: Conversation, role: StoredMessage['role'], text:
 // ── Phone connections ───────────────────────────────────────────────────────
 type WireOut =
   | { type: 'reply'; id: string; text: string; audio_url?: string; conversation: string }
+  | { type: 'thinking'; conversation: string } // the message reached Claude
   | { type: 'status'; status: string }
   | { type: 'capture'; id: string }
   | { type: 'conversation'; id: string; title: string }
@@ -205,15 +206,23 @@ function requestPhoto(): Promise<string | undefined> {
 }
 
 // ── Claude Code session for the current conversation ────────────────────────
-type Turn = { conversationId: string; timer: ReturnType<typeof setTimeout> }
-type Session = { conversationId: string; proc: Subprocess<'pipe', 'pipe', 'inherit'>; turns: Turn[]; lastMode: string }
+// One reply to the phone. Messages sent before it is ready join the same turn: Claude either
+// picks them up while working or answers them right after, and the answers are sent as one.
+type Turn = {
+  conversationId: string
+  timer: ReturnType<typeof setTimeout>
+  unread: Set<string> // ids of messages Claude has not picked up yet
+  answers: string[]
+}
+type Session = { conversationId: string; proc: Subprocess<'pipe', 'pipe', 'inherit'>; turn?: Turn; lastMode: string }
 
 let session: Session | undefined
 let modelName = MODEL
 
 function finishTurn(target: Session, text: string, failed: boolean) {
-  const turn = target.turns.shift()
+  const turn = target.turn
   if (!turn) return
+  target.turn = undefined
   clearTimeout(turn.timer)
   const conversation = store.conversations.find(c => c.id === turn.conversationId)
   if (conversation && !failed) {
@@ -239,12 +248,16 @@ async function readSession(target: Session) {
       let event: any
       try { event = JSON.parse(line) } catch { continue }
       if (event.type === 'system' && event.subtype === 'init' && event.model) modelName = event.model
-      if (event.type === 'result') {
+      if (event.type === 'user' && event.isReplay) target.turn?.unread.delete(event.uuid)
+      if (event.type === 'result' && target.turn) {
+        const turn = target.turn
         const failed = !!event.is_error
-        const text = typeof event.result === 'string' && event.result.trim()
-          ? event.result.trim()
-          : 'Sorry, I could not answer that.'
-        finishTurn(target, failed ? 'Sorry, something went wrong on my side. Try again.' : text, failed)
+        if (!failed && typeof event.result === 'string' && event.result.trim()) turn.answers.push(event.result.trim())
+        if (turn.unread.size === 0) {
+          const answer = turn.answers.join(' ')
+          const fallback = failed ? 'Sorry, something went wrong on my side. Try again.' : 'Sorry, I could not answer that.'
+          finishTurn(target, answer || fallback, failed && !answer)
+        }
         if (failed) log(`claude error: ${String(event.result ?? event.subtype).slice(0, 200)}`)
       }
     }
@@ -252,7 +265,7 @@ async function readSession(target: Session) {
   await target.proc.exited
   log(`claude session ended (${target.conversationId.slice(0, 8)})`)
   if (session === target) session = undefined
-  while (target.turns.length) finishTurn(target, 'Sorry, I lost the connection to Claude. Try again.', true)
+  finishTurn(target, 'Sorry, I lost the connection to Claude. Try again.', true)
 }
 
 function startSession(conversation: Conversation): Session {
@@ -261,6 +274,7 @@ function startSession(conversation: Conversation): Session {
     '--input-format', 'stream-json',
     '--output-format', 'stream-json',
     '--verbose',
+    '--replay-user-messages',
     '--mcp-config', MCP_CONFIG_FILE,
     '--strict-mcp-config',
     '--permission-mode', PERMISSION_MODE,
@@ -270,7 +284,7 @@ function startSession(conversation: Conversation): Session {
     ...(conversation.started ? ['--resume', conversation.id] : ['--session-id', conversation.id]),
   ]
   const proc = Bun.spawn(args, { cwd: SESSION_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
-  const started: Session = { conversationId: conversation.id, proc, turns: [], lastMode: '' }
+  const started: Session = { conversationId: conversation.id, proc, lastMode: '' }
   log(`claude session started (${conversation.id.slice(0, 8)}, ${conversation.started ? 'resumed' : 'new'})`)
   void readSession(started)
   return started
@@ -303,11 +317,17 @@ function selectConversation(id: string): Conversation | undefined {
   return conversation
 }
 
-function deliver(text: string, mode: string | undefined, imagePath?: string) {
+function deliver(text: string, mode: string | undefined, imagePath?: string, lastReplyUnheard = false) {
   const conversation = currentConversation()
   const target = ensureSession()
   const spoken = text.trim() || '(no words)'
-  remember(conversation, 'user', spoken)
+  const lastUserMessage = target.turn && conversation.messages.findLast(m => m.role === 'user')
+  if (lastUserMessage) {
+    lastUserMessage.text += ` ${spoken}`
+    saveStore()
+  } else {
+    remember(conversation, 'user', spoken)
+  }
   if (imagePath) remember(conversation, 'photo', '', imagePath)
   broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
 
@@ -320,18 +340,32 @@ function deliver(text: string, mode: string | undefined, imagePath?: string) {
   }
   const modeNote = mode && mode !== target.lastMode ? `[The user set this mode: ${mode}]\n\n` : ''
   if (mode) target.lastMode = mode
-  content.push({ type: 'text', text: `${modeNote}${spoken}` })
+  const unheardNote = lastReplyUnheard
+    ? '[The user was talking when your last reply came, so it was not spoken. Repeat whatever in it still matters.]\n\n'
+    : ''
+  const additionNote = target.turn
+    ? '[The user added this to the message you were already working on. If you have already answered that one, your answer will be spoken right before this one, so do not repeat it.]\n\n'
+    : ''
+  content.push({ type: 'text', text: `${modeNote}${unheardNote}${additionNote}${spoken}` })
 
   const timer = setTimeout(() => {
-    if (target.turns[0]?.timer === timer) {
+    if (target.turn?.timer === timer) {
       log('claude did not answer in time; restarting the session')
       if (session === target) session = undefined
       try { target.proc.kill() } catch {}
     }
   }, REPLY_TIMEOUT_MS)
-  target.turns.push({ conversationId: conversation.id, timer })
-  target.proc.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`)
+  const id = crypto.randomUUID()
+  if (target.turn) {
+    clearTimeout(target.turn.timer)
+    target.turn.timer = timer
+    target.turn.unread.add(id)
+  } else {
+    target.turn = { conversationId: conversation.id, timer, unread: new Set([id]), answers: [] }
+  }
+  target.proc.stdin.write(`${JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content } })}\n`)
   target.proc.stdin.flush()
+  broadcast({ type: 'thinking', conversation: conversation.id })
   log(`← ${spoken.slice(0, 80)}${imagePath ? ' [+image]' : ''}`)
 }
 
@@ -532,10 +566,10 @@ Bun.serve({
     },
     message: (_, raw) => {
       try {
-        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string }
+        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string; unheard?: boolean }
         const image = msg.image ? saveImage(Buffer.from(msg.image, 'base64'), 'ws') : undefined
         const { text, mode } = splitLegacyText(msg.text?.trim() ?? '')
-        if (text || image) deliver(text, msg.mode || mode, image)
+        if (text || image) deliver(text, msg.mode || mode, image, msg.unheard)
       } catch (e) {
         log(`bad message from phone: ${e}`)
       }

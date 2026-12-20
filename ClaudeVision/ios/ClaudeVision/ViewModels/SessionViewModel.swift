@@ -17,7 +17,9 @@ class SessionViewModel: ObservableObject {
     @Published var currentTranscription: String = ""
     @Published var isConnected: Bool = false
     @Published var errorMessage: String?
-    @Published var isProcessing: Bool = false
+    @Published var isProcessing: Bool = false {
+        didSet { if !isProcessing { thinkingCue.stop() } }
+    }
     @Published var connectionMode: ClaudeBridge.ConnectionMode = .channel
 
     @Published var config: ClaudeConfig {
@@ -56,6 +58,9 @@ class SessionViewModel: ObservableObject {
     let speechManager = SpeechManager()
     let cameraManager = CameraManager()
     let rayBanManager = RayBanManager()
+    private let thinkingCue = ThinkingCue()
+    /// The last reply came while the user was talking, so it was shown but not spoken.
+    private var lastReplyUnheard = false
     private var cancellables = Set<AnyCancellable>()
 
     // Conversation mode: while true, the mic reopens by itself whenever nothing else is happening.
@@ -113,10 +118,16 @@ class SessionViewModel: ObservableObject {
                 self.transcript.append(TranscriptMessage(role: .assistant, text: text))
                 self.isProcessing = false
 
+                if self.isUserTalking {
+                    self.lastReplyUnheard = true
+                    self.state = .listening
+                    return
+                }
+
                 if let audioUrl, let url = URL(string: audioUrl) {
                     // Play TTS audio from channel server
                     self.state = .speaking
-                    self.speechManager.playRemoteAudio(url: url) { [weak self] in
+                    self.speechManager.playRemoteAudio(url: url, text: text) { [weak self] in
                         Task { @MainActor in
                             guard let self, self.isConnected, self.state == .speaking else { return }
                             self.startListening()
@@ -131,6 +142,18 @@ class SessionViewModel: ObservableObject {
             }
         }
 
+        // The server has the message and Claude is on it
+        bridge.onThinking = { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isProcessing else { return }
+                self.thinkingCue.messageReceived()
+            }
+        }
+        thinkingCue.canTick = { [weak self] in
+            guard let self else { return false }
+            return self.isConnected && !self.isUserTalking
+        }
+
         bridge.onStatus = { [weak self] status in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -141,6 +164,8 @@ class SessionViewModel: ObservableObject {
                     try? AudioSessionManager.shared.configureForVoiceChat()
                     self.startActiveFrameSource()
                     await self.loadCurrentConversation()
+                    // The reply may have come while the connection was down
+                    if self.transcript.last?.role == .assistant { self.isProcessing = false }
                 }
             }
         }
@@ -241,6 +266,7 @@ class SessionViewModel: ObservableObject {
 
     func disconnect() {
         wantsListening = false
+        isProcessing = false
         speechManager.stopListening()
         speechManager.stopSpeaking()
         cameraManager.stop()
@@ -314,7 +340,7 @@ class SessionViewModel: ObservableObject {
         if speechManager.isListening {
             wantsListening = false
             speechManager.stopListening()
-            state = .idle
+            state = isProcessing ? .thinking : .idle
         } else {
             wantsListening = true
             startListening()
@@ -324,17 +350,23 @@ class SessionViewModel: ObservableObject {
     /// Reopen the mic when it closed by itself: recognition timed out, the audio route changed,
     /// or the input was not ready yet. Runs once a second and fails quietly until it works.
     private func keepListening() {
-        guard wantsListening, isConnected, !isProcessing,
+        if wantsListening { speechManager.keepListeningForInterruption() }
+        // In channel mode the mic is open while Claude thinks, so more can be added to the message
+        guard wantsListening, isConnected, !isProcessing || bridge.mode == .channel,
               !speechManager.isListening, !speechManager.isSpeaking else { return }
         do {
             try speechManager.startListening()
-            state = .listening
+            state = isProcessing ? .thinking : .listening
             if errorMessage?.hasPrefix("Mic:") == true {
                 errorMessage = nil
             }
         } catch {
-            state = .idle
+            state = isProcessing ? .thinking : .idle
         }
+    }
+
+    private var isUserTalking: Bool {
+        speechManager.isListening && !currentTranscription.isEmpty
     }
 
     func startListening() {
@@ -343,7 +375,7 @@ class SessionViewModel: ObservableObject {
         }
         do {
             try speechManager.startListening()
-            state = .listening
+            state = isProcessing ? .thinking : .listening
             errorMessage = nil
         } catch {
             errorMessage = "Mic: \(error.localizedDescription)"
@@ -359,6 +391,12 @@ class SessionViewModel: ObservableObject {
             Task { @MainActor in
                 await self?.handleUserSpeech(text)
             }
+        }
+
+        speechManager.canInterrupt = { [weak self] in self?.wantsListening ?? false }
+        speechManager.onInterrupted = { [weak self] in
+            // The mic is already open and has the first words, so do not restart it
+            self?.state = .listening
         }
 
         speechManager.setPauseThreshold(config.speechPauseThreshold)
@@ -380,10 +418,16 @@ class SessionViewModel: ObservableObject {
     }
 
     private func handleUserSpeech(_ text: String) async {
-        guard !isProcessing else { return }
+        // Talking again before the reply adds to the message Claude is already working on
+        let isAddition = isProcessing
+        guard !isAddition || bridge.mode == .channel else { return }
         isProcessing = true
 
-        transcript.append(TranscriptMessage(role: .user, text: text))
+        if isAddition, let index = transcript.lastIndex(where: { $0.role == .user }) {
+            transcript[index].text += " \(text)"
+        } else {
+            transcript.append(TranscriptMessage(role: .user, text: text))
+        }
         currentTranscription = ""
         state = .thinking
         errorMessage = nil
@@ -393,7 +437,9 @@ class SessionViewModel: ObservableObject {
         let source = activeFrameSource == .rayBan ? "rayban" : "iphone"
 
         if bridge.mode == .channel {
-            bridge.sendMessage(text: text, source: source, mode: mode)
+            bridge.sendMessage(text: text, source: source, mode: mode, lastReplyUnheard: lastReplyUnheard)
+            lastReplyUnheard = false
+            keepListening()
             print("[Session] Sent to channel: \"\(text)\" [mode: \(modeManager.activeMode.name)]")
             // Reply comes back via onReply callback — don't set isProcessing = false here
 

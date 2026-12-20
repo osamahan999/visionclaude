@@ -165,7 +165,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     // MARK: - Send Messages
 
     /// Send text + optional image via WebSocket (channel mode)
-    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil) {
+    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil, lastReplyUnheard: Bool = false) {
         guard mode == .channel else {
             // Fallback to REST
             Task { try? await chatREST(text: text, images: image.map { [$0] } ?? []) }
@@ -183,6 +183,9 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
         }
         if let modeNote {
             payload["mode"] = modeNote
+        }
+        if lastReplyUnheard {
+            payload["unheard"] = true
         }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),

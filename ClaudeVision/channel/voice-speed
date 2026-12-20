@@ -1,0 +1,13 @@
+#!/bin/sh
+# Show or set how fast the glasses voice speaks: voice-speed [0.5-2.0]. Applies from the next reply.
+file="$HOME/.claude/channels/visionclaude/voice-speed"
+if [ $# -eq 0 ]; then
+  cat "$file" 2>/dev/null || echo 1.0
+  exit
+fi
+echo "$1" | grep -Eq '^[0-9]+(\.[0-9]+)?$' && awk -v s="$1" 'BEGIN { exit !(s >= 0.5 && s <= 2.0) }' || {
+  echo "speed must be a number from 0.5 to 2.0" >&2
+  exit 1
+}
+echo "$1" > "$file"
+echo "voice speed: $1"

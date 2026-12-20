@@ -73,7 +73,7 @@ struct AnyCodable: Decodable {
 struct TranscriptMessage: Identifiable {
     let id = UUID()
     let role: Role
-    let text: String
+    var text: String
     let timestamp: Date
     let toolCalls: [ToolCallResult]
     let imageData: Data?     // a photo taken just now

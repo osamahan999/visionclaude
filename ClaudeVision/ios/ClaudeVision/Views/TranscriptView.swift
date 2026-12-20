@@ -5,6 +5,8 @@ import SwiftUI
 struct ChatTranscriptView: View {
     let messages: [TranscriptMessage]
     let isThinking: Bool
+    /// What you are saying right now, before it is sent.
+    let liveText: String
     let loadImage: (String) async -> Data?
 
     private let bottomAnchor = "bottom"
@@ -16,6 +18,10 @@ struct ChatTranscriptView: View {
                     ForEach(messages) { message in
                         ChatMessageRow(message: message, loadImage: loadImage)
                             .id(message.id)
+                    }
+                    if !liveText.isEmpty {
+                        LiveSpeechBubble(text: liveText)
+                            .transition(.opacity)
                     }
                     if isThinking {
                         ThinkingIndicator()
@@ -32,6 +38,9 @@ struct ChatTranscriptView: View {
                 withAnimation(.easeOut(duration: 0.25)) {
                     proxy.scrollTo(bottomAnchor, anchor: .bottom)
                 }
+            }
+            .onChange(of: liveText) { _, _ in
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
             }
             .onChange(of: isThinking) { _, _ in
                 withAnimation(.easeOut(duration: 0.25)) {
@@ -70,6 +79,56 @@ struct ChatMessageRow: View {
                 .textSelection(.enabled)
         case .photo:
             ChatPhoto(message: message, loadImage: loadImage)
+        }
+    }
+}
+
+// MARK: - Live speech
+
+/// Your words as they are recognized, with the newest word highlighted.
+struct LiveSpeechText: View {
+    let text: String
+
+    var body: some View {
+        Text(styled)
+    }
+
+    private var styled: AttributedString {
+        let lastWordStart = text.lastIndex(of: " ").map { text.index(after: $0) } ?? text.startIndex
+        var settled = AttributedString(String(text[..<lastWordStart]))
+        settled.foregroundColor = Theme.text
+        var newest = AttributedString(String(text[lastWordStart...]))
+        newest.foregroundColor = Theme.accent
+        return settled + newest
+    }
+}
+
+/// The message you are still speaking, placed where it will land once it is sent.
+struct LiveSpeechBubble: View {
+    let text: String
+
+    var body: some View {
+        HStack {
+            Spacer(minLength: 48)
+            VStack(alignment: .trailing, spacing: 6) {
+                LiveSpeechText(text: text)
+                    .font(.system(size: 17))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(Theme.accent.opacity(0.6), lineWidth: 1.5)
+                    )
+                HStack(spacing: 5) {
+                    Image(systemName: "waveform")
+                        .symbolEffect(.variableColor.iterative, options: .repeating)
+                        .foregroundStyle(Theme.accent)
+                    Text("Listening")
+                        .foregroundStyle(Theme.secondary)
+                }
+                .font(.system(size: 12))
+            }
         }
     }
 }

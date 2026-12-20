@@ -4,6 +4,8 @@
     GET  /health  {"ok": true, "voice": "af_heart"}
 
 Usage: tts_server.py [--port 18791] [--voice af_heart] [--speed 1.0]
+The default speed can be changed while running: write a number from 0.5 to 2.0 to
+~/.claude/channels/visionclaude/voice-speed (or run the voice-speed script).
 Needs: kokoro, lameenc, numpy. Listens on 127.0.0.1 only.
 """
 from __future__ import annotations
@@ -13,6 +15,7 @@ import json
 import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import lameenc
 import numpy as np
@@ -20,6 +23,7 @@ from kokoro import KModel, KPipeline
 
 SAMPLE_RATE = 24000
 REPO = "hexgrad/Kokoro-82M"
+SPEED_FILE = Path.home() / ".claude/channels/visionclaude/voice-speed"
 VOICE_NAME = re.compile(r"^[a-z]{2}_[a-z]+$")
 
 parser = argparse.ArgumentParser()
@@ -31,6 +35,15 @@ options = parser.parse_args()
 model = KModel(repo_id=REPO).to("cpu").eval()
 pipelines: dict[str, KPipeline] = {}
 lock = threading.Lock()
+
+
+def default_speed() -> float:
+    """The saved speed, read for every reply so changes apply without a restart."""
+    try:
+        speed = float(SPEED_FILE.read_text())
+    except (OSError, ValueError):
+        return options.speed
+    return speed if 0.5 <= speed <= 2.0 else options.speed
 
 
 def synthesize(text: str, voice: str, speed: float) -> bytes:
@@ -75,7 +88,7 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
             text = str(body.get("text", "")).strip()
             voice = str(body.get("voice") or options.voice)
-            speed = float(body.get("speed") or options.speed)
+            speed = float(body.get("speed") or default_speed())
             if not text or not VOICE_NAME.match(voice):
                 self.reply(400, b"bad request", "text/plain")
                 return

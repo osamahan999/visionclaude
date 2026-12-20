@@ -27,6 +27,9 @@ struct VoiceModeView: View {
                 Spacer()
 
                 orb
+                    .scaleEffect(isShowingLiveSpeech ? 0.6 : 1.0)
+                    .frame(width: 260, height: isShowingLiveSpeech ? 160 : 260)
+                    .animation(.spring(duration: 0.45), value: isShowingLiveSpeech)
                     .onTapGesture {
                         if viewModel.state == .speaking {
                             viewModel.interruptSpeaking()
@@ -38,14 +41,18 @@ struct VoiceModeView: View {
                     .foregroundStyle(Theme.text)
                     .padding(.top, 34)
 
-                Text(caption)
-                    .font(.system(size: 15))
-                    .foregroundStyle(Theme.secondary)
-                    .multilineTextAlignment(.center)
-                    .lineLimit(5)
-                    .padding(.horizontal, 32)
-                    .padding(.top, 12)
-                    .frame(minHeight: 96, alignment: .top)
+                if isShowingLiveSpeech {
+                    liveSpeech
+                } else {
+                    Text(caption)
+                        .font(.system(size: 15))
+                        .foregroundStyle(Theme.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(5)
+                        .padding(.horizontal, 32)
+                        .padding(.top, 12)
+                        .frame(minHeight: 96, alignment: .top)
+                }
 
                 Spacer()
 
@@ -77,6 +84,32 @@ struct VoiceModeView: View {
                 .padding(.bottom, 28)
             }
         }
+    }
+
+    // MARK: - Live speech
+
+    private var isShowingLiveSpeech: Bool {
+        viewModel.errorMessage == nil && !viewModel.currentTranscription.isEmpty
+    }
+
+    /// Your words in large type, following the newest line.
+    private var liveSpeech: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical, showsIndicators: false) {
+                LiveSpeechText(text: viewModel.currentTranscription)
+                    .font(.system(size: 26, weight: .medium))
+                    .lineSpacing(4)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: .infinity)
+                    .id("live")
+            }
+            .onChange(of: viewModel.currentTranscription) { _, _ in
+                proxy.scrollTo("live", anchor: .bottom)
+            }
+        }
+        .frame(height: 200)
+        .padding(.horizontal, 28)
+        .padding(.top, 16)
     }
 
     // MARK: - Orb
@@ -132,7 +165,7 @@ struct VoiceModeView: View {
         guard viewModel.isConnected else { return "Not connected" }
         switch viewModel.state {
         case .listening: return "Listening"
-        case .thinking: return "Thinking"
+        case .thinking: return isShowingLiveSpeech ? "Adding to your message" : "Thinking"
         case .speaking: return "Speaking"
         case .idle: return viewModel.wantsListening ? "Ready" : "Mic off"
         case .disconnected: return "Not connected"
@@ -141,7 +174,6 @@ struct VoiceModeView: View {
 
     private var caption: String {
         if let error = viewModel.errorMessage { return error }
-        if !viewModel.currentTranscription.isEmpty { return viewModel.currentTranscription }
         if viewModel.state == .speaking,
            let last = viewModel.transcript.last(where: { $0.role == .assistant }) {
             return last.text

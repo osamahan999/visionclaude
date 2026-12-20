@@ -451,6 +451,8 @@ struct SettingsView: View {
 
     // MARK: - Voice Section
 
+    @AppStorage(InterruptionDetector.settingKey) private var interruptByTalking = true
+
     private var voiceSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
@@ -463,6 +465,12 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
                 Slider(value: $config.speechPauseThreshold, in: 0.5...3.0, step: 0.5)
+                    .tint(accentColor)
+            }
+
+            HStack(spacing: 14) {
+                settingIcon("hand.raised.fill", color: .green)
+                Toggle("Interrupt by talking", isOn: $interruptByTalking)
                     .tint(accentColor)
             }
 

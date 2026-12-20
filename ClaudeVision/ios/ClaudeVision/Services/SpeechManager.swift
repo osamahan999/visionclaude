@@ -87,13 +87,16 @@ class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
     private var player: AVAudioPlayer?
     private var completion: (() -> Void)?
 
-    func play(data: Data, completion: @escaping () -> Void) {
+    /// `keepsMicOpen` leaves the audio session in its recording setup so the user can interrupt.
+    func play(data: Data, keepsMicOpen: Bool = false, completion: @escaping () -> Void) {
         self.completion = completion
 
         do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
-            try session.setActive(true)
+            if !keepsMicOpen {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+                try session.setActive(true)
+            }
 
             player = try AVAudioPlayer(data: data)
             player?.delegate = self
@@ -133,6 +136,14 @@ class SpeechManager: NSObject, ObservableObject {
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private let audioEngine = AVAudioEngine()
+    private var recognitionID = 0
+
+    // Interrupting: while Claude speaks the mic stays open, and this decides if the user is talking.
+    private var interruptionDetector: InterruptionDetector?
+    private var wasInterrupted = false
+    var canInterrupt: () -> Bool = { false }
+    /// Called just before playback stops because the user started talking.
+    var onInterrupted: (() -> Void)?
 
     // TTS — ElevenLabs (direct REST, no package)
     private var elevenLabsClient: ElevenLabsTTSClient?
@@ -196,7 +207,11 @@ class SpeechManager: NSObject, ObservableObject {
 
         // Reconfigure audio session for recording
         try? AudioSessionManager.shared.configureForVoiceChat()
+        try openMic()
+        transcribedText = ""
+    }
 
+    private func openMic() throws {
         // Reset audio engine to pick up current route (iPhone mic vs Bluetooth)
         audioEngine.reset()
 
@@ -211,6 +226,17 @@ class SpeechManager: NSObject, ObservableObject {
         recognitionRequest = request
 
         let inputNode = audioEngine.inputNode
+        // Echo cancellation, so the mic does not hear Claude's own voice
+        let wantsEchoCancellation = InterruptionDetector.isEnabled
+        if inputNode.isVoiceProcessingEnabled != wantsEchoCancellation {
+            try? inputNode.setVoiceProcessingEnabled(wantsEchoCancellation)
+        }
+        if inputNode.isVoiceProcessingEnabled {
+            // Do not turn Claude's voice down while the mic is open
+            inputNode.voiceProcessingOtherAudioDuckingConfiguration =
+                AVAudioVoiceProcessingOtherAudioDuckingConfiguration(enableAdvancedDucking: false, duckingLevel: .min)
+        }
+
         // Use the node's ACTUAL output format — this adapts to whatever
         // audio route is active (iPhone mic = 48kHz, Bluetooth HFP = 16kHz)
         let recordingFormat = inputNode.outputFormat(forBus: 0)
@@ -228,23 +254,68 @@ class SpeechManager: NSObject, ObservableObject {
         audioEngine.prepare()
         try audioEngine.start()
 
+        recognitionID += 1
+        let id = recognitionID
         recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                // A cancelled task can still report back after the next one has started
+                guard let self, self.recognitionID == id, self.isListening else { return }
                 if let result {
+                    if let detector = self.interruptionDetector {
+                        guard detector.isInterruption(result.bestTranscription.formattedString) else {
+                            if result.isFinal || error != nil { self.closeMic() }
+                            return
+                        }
+                        self.interruptionDetector = nil
+                        self.wasInterrupted = true
+                        self.onInterrupted?()
+                        self.stopSpeaking()
+                    }
                     self.transcribedText = result.bestTranscription.formattedString
                     self.resetSilenceTimer()
                     if result.isFinal { self.handleFinalResult() }
                 }
-                if error != nil { self.stopListening() }
+                if error != nil { self.closeMic() }
             }
         }
 
         isListening = true
-        transcribedText = ""
+    }
+
+    /// Open the mic while Claude says `text`, so talking over it interrupts. Returns whether it is open.
+    private func listenForInterruption(of text: String) -> Bool {
+        stopListening()
+        guard InterruptionDetector.isEnabled, canInterrupt() else { return false }
+        try? AudioSessionManager.shared.configureForVoiceChat()
+        interruptionDetector = InterruptionDetector(spokenText: text)
+        do {
+            try openMic()
+            return true
+        } catch {
+            print("[Speech] Cannot listen while speaking: \(error.localizedDescription)")
+            stopListening()
+            return false
+        }
+    }
+
+    /// Reopen the mic if recognition ended by itself while Claude is still talking.
+    func keepListeningForInterruption() {
+        guard isSpeaking, interruptionDetector != nil, !isListening else { return }
+        if (try? openMic()) == nil { closeMic() }
+    }
+
+    private func finishedSpeaking() {
+        if interruptionDetector != nil { stopListening() }
+        isSpeaking = false
     }
 
     func stopListening() {
+        interruptionDetector = nil
+        wasInterrupted = false
+        closeMic()
+    }
+
+    private func closeMic() {
         silenceTimer?.invalidate()
         silenceTimer = nil
         audioEngine.stop()
@@ -266,15 +337,22 @@ class SpeechManager: NSObject, ObservableObject {
     private func handleSpeechPause() {
         let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        stopListening()
-        onSpeechPause?(text)
+        finishUtterance(text)
     }
 
     private func handleFinalResult() {
         let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        finishUtterance(text)
+    }
+
+    private func finishUtterance(_ text: String) {
+        let onlyStopped = wasInterrupted && InterruptionDetector.isOnlyStopCommand(text)
         stopListening()
-        guard !text.isEmpty else { return }
-        onSpeechPause?(text)
+        if onlyStopped {
+            transcribedText = ""
+        } else if !text.isEmpty {
+            onSpeechPause?(text)
+        }
     }
 
     // MARK: - TTS
@@ -290,13 +368,14 @@ class SpeechManager: NSObject, ObservableObject {
     }
 
     func stopSpeaking() {
+        if interruptionDetector != nil { stopListening() }
         AudioDataPlayer.shared.stop()
         appleSynthesizer.stopSpeaking(at: .immediate)
         isSpeaking = false
     }
 
     /// Play TTS audio from a remote URL (used in channel mode where server generates TTS)
-    func playRemoteAudio(url: URL, completion: @escaping () -> Void) {
+    func playRemoteAudio(url: URL, text: String, completion: @escaping () -> Void) {
         isSpeaking = true
         Task {
             do {
@@ -308,9 +387,10 @@ class SpeechManager: NSObject, ObservableObject {
                     return
                 }
                 print("[Speech] Playing remote audio: \(data.count) bytes from \(url.lastPathComponent)")
-                AudioDataPlayer.shared.play(data: data) { [weak self] in
+                let micOpen = self.listenForInterruption(of: text)
+                AudioDataPlayer.shared.play(data: data, keepsMicOpen: micOpen) { [weak self] in
                     Task { @MainActor in
-                        self?.isSpeaking = false
+                        self?.finishedSpeaking()
                         print("[Speech] Remote audio playback finished")
                     }
                     completion()
@@ -331,9 +411,10 @@ class SpeechManager: NSObject, ObservableObject {
                 let audioData = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
                 print("[Speech] ElevenLabs: received \(audioData.count) bytes, playing...")
 
-                AudioDataPlayer.shared.play(data: audioData) { [weak self] in
+                let micOpen = self.listenForInterruption(of: text)
+                AudioDataPlayer.shared.play(data: audioData, keepsMicOpen: micOpen) { [weak self] in
                     Task { @MainActor in
-                        self?.isSpeaking = false
+                        self?.finishedSpeaking()
                         self?.onSpeechFinished?()
                         print("[Speech] ElevenLabs playback finished")
                     }
@@ -357,6 +438,7 @@ class SpeechManager: NSObject, ObservableObject {
             utterance.voice = premiumVoice
         }
 
+        _ = listenForInterruption(of: text)
         appleSynthesizer.speak(utterance)
     }
 
@@ -370,7 +452,7 @@ class SpeechManager: NSObject, ObservableObject {
 extension SpeechManager: AVSpeechSynthesizerDelegate {
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in
-            self.isSpeaking = false
+            self.finishedSpeaking()
             self.onSpeechFinished?()
         }
     }
