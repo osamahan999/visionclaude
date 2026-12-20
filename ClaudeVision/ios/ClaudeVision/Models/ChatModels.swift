@@ -25,6 +25,24 @@ struct HealthResponse: Decodable {
     let tts: Bool?            // channel mode
 }
 
+struct ConversationSummary: Identifiable, Decodable, Equatable {
+    let id: String
+    let title: String
+    let updatedAt: String
+    let count: Int
+}
+
+struct ConversationMessage: Decodable {
+    let role: String
+    let text: String
+}
+
+struct ConversationListResponse: Decodable {
+    let current: String
+    let conversations: [ConversationSummary]
+    let messages: [ConversationMessage]?
+}
+
 // Wrapper for decoding arbitrary JSON values
 struct AnyCodable: Decodable {
     let value: Any

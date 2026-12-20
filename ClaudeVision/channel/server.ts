@@ -1,102 +1,156 @@
 #!/usr/bin/env bun
 /**
- * VisionClaude Channel for Claude Code.
+ * VisionClaude server.
  *
- * Bridges an iOS app (camera + voice + Meta Ray-Ban glasses) into a running
- * Claude Code session via the MCP channel contract. Messages from the phone
- * arrive over WebSocket/HTTP and are pushed as channel notifications. Claude
- * replies via the reply tool, which forwards back to the iOS app.
- *
- * Supports:
- *  - Text messages (voice transcriptions)
- *  - Image uploads (camera frames, glasses frames)
- *  - Voice + image combo (describe what I see)
- *  - File attachments
- *  - ElevenLabs TTS for voice responses
+ * Bridges the iOS app (voice + camera + Meta Ray-Ban glasses) to Claude Code
+ * running headless on this machine. Each conversation is a Claude Code session;
+ * the app picks which one it talks to. Claude sees a photo only when it calls
+ * the `look` tool (look-mcp.ts), which asks the phone for one. Replies are
+ * spoken with a local voice (tts_server.py) when it is running.
  */
 
-import { Server } from '@modelcontextprotocol/sdk/server/index.js'
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
-import {
-  ListToolsRequestSchema,
-  CallToolRequestSchema,
-} from '@modelcontextprotocol/sdk/types.js'
-import { readFileSync, writeFileSync, mkdirSync, statSync, copyFileSync, existsSync } from 'fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'fs'
 import { homedir, networkInterfaces } from 'os'
-import { join, extname, basename } from 'path'
-import type { ServerWebSocket } from 'bun'
+import { join, extname } from 'path'
+import type { ServerWebSocket, Subprocess } from 'bun'
 
 // ── Config ──────────────────────────────────────────────────────────────────
 const PORT = Number(process.env.VISIONCLAUDE_PORT ?? 18790)
 const STATE_DIR = join(homedir(), '.claude', 'channels', 'visionclaude')
-const INBOX_DIR = join(STATE_DIR, 'inbox')    // images from phone
-const OUTBOX_DIR = join(STATE_DIR, 'outbox')  // files from Claude
-const ENV_FILE = join(STATE_DIR, '.env')
+const INBOX_DIR = join(STATE_DIR, 'inbox')
+const OUTBOX_DIR = join(STATE_DIR, 'outbox')
+const WORK_DIR = join(STATE_DIR, 'workspace')
+const STORE_FILE = join(STATE_DIR, 'conversations.json')
+const MCP_CONFIG_FILE = join(STATE_DIR, 'mcp.json')
+const CLAUDE_BIN = process.env.VISIONCLAUDE_CLAUDE ?? 'claude'
+const MODEL = process.env.VISIONCLAUDE_MODEL ?? ''
+const TTS_URL = process.env.VISIONCLAUDE_TTS_URL ?? 'http://127.0.0.1:18791/tts'
+const REPLY_TIMEOUT_MS = 180_000
+const PHOTO_TIMEOUT_MS = 12_000
+const KEPT_MESSAGES = 60
 
-// Load .env for ElevenLabs key
-try {
-  for (const line of readFileSync(ENV_FILE, 'utf8').split('\n')) {
-    const m = line.match(/^(\w+)=(.*)$/)
-    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2]
-  }
-} catch {}
+for (const dir of [STATE_DIR, INBOX_DIR, OUTBOX_DIR, WORK_DIR]) mkdirSync(dir, { recursive: true })
 
-let ELEVENLABS_KEY = process.env.ELEVENLABS_API_KEY ?? ''
-const ELEVENLABS_VOICE = process.env.ELEVENLABS_VOICE_ID ?? 'XB0fDUnXU5powFXDhCwa' // Charlotte
-const ELEVENLABS_MODEL = 'eleven_flash_v2_5'
+const SYSTEM_PROMPT = [
+  'You are the voice assistant in the user\'s Meta Ray-Ban glasses.',
+  'Everything you write is spoken aloud. Answer in one to three short plain sentences unless asked for detail. No markdown, lists, headings or emoji.',
+  'You cannot see anything unless you call the look tool, which takes one photo from the glasses camera.',
+  'Call look only when the user asks you to look at, see, read, identify or check something in front of them. Never call it otherwise; when a question does not need the camera, just answer.',
+  'The user\'s words come from speech recognition and may be slightly garbled; answer the likely meaning.',
+].join('\n')
 
-// ── Auth ──────────────────────────────────────────────────────────────────
-// Generate a random token on first run, save it, reuse on restarts
+function log(msg: string) {
+  process.stderr.write(`[visionclaude] ${msg}\n`)
+}
+
+// ── Auth ────────────────────────────────────────────────────────────────────
 function loadOrCreateToken(): string {
   const tokenFile = join(STATE_DIR, '.channel-token')
   try {
     const existing = readFileSync(tokenFile, 'utf8').trim()
     if (existing.length >= 16) return existing
   } catch {}
-  // Generate a 32-char hex token
   const token = Array.from(crypto.getRandomValues(new Uint8Array(16)))
     .map(b => b.toString(16).padStart(2, '0'))
     .join('')
-  mkdirSync(STATE_DIR, { recursive: true })
   writeFileSync(tokenFile, token, { mode: 0o600 })
   return token
 }
 const CHANNEL_TOKEN = process.env.VISIONCLAUDE_TOKEN ?? loadOrCreateToken()
 
 function checkAuth(req: Request): boolean {
-  // Check Authorization header: "Bearer <token>"
-  const authHeader = req.headers.get('authorization')
-  if (authHeader === `Bearer ${CHANNEL_TOKEN}`) return true
-  // Check query param: ?token=<token>
-  const url = new URL(req.url)
-  if (url.searchParams.get('token') === CHANNEL_TOKEN) return true
-  return false
+  if (req.headers.get('authorization') === `Bearer ${CHANNEL_TOKEN}`) return true
+  return new URL(req.url).searchParams.get('token') === CHANNEL_TOKEN
 }
 
 function unauthorized(): Response {
   return Response.json(
     { error: 'unauthorized', hint: 'Set the channel token in iOS app Settings → Channel Token' },
-    { status: 401 }
+    { status: 401 },
   )
 }
 
-// ── Types ───────────────────────────────────────────────────────────────────
+writeFileSync(
+  MCP_CONFIG_FILE,
+  JSON.stringify({
+    mcpServers: {
+      glasses: {
+        command: process.execPath,
+        args: ['run', join(import.meta.dir, 'look-mcp.ts')],
+        env: { VISIONCLAUDE_PORT: String(PORT), VISIONCLAUDE_TOKEN: CHANNEL_TOKEN },
+      },
+    },
+  }),
+  { mode: 0o600 },
+)
+
+// ── Conversations ───────────────────────────────────────────────────────────
+type StoredMessage = { role: 'user' | 'assistant'; text: string; ts: string }
+type Conversation = {
+  id: string
+  title: string
+  createdAt: string
+  updatedAt: string
+  started: boolean
+  messages: StoredMessage[]
+}
+type Store = { current: string; conversations: Conversation[] }
+
+function newConversation(): Conversation {
+  const now = new Date().toISOString()
+  return { id: crypto.randomUUID(), title: 'New conversation', createdAt: now, updatedAt: now, started: false, messages: [] }
+}
+
+function loadStore(): Store {
+  try {
+    const parsed = JSON.parse(readFileSync(STORE_FILE, 'utf8')) as Store
+    if (parsed.conversations?.length && parsed.conversations.some(c => c.id === parsed.current)) return parsed
+  } catch {}
+  const first = newConversation()
+  return { current: first.id, conversations: [first] }
+}
+
+const store = loadStore()
+
+function saveStore() {
+  const tmp = `${STORE_FILE}.tmp`
+  writeFileSync(tmp, JSON.stringify(store))
+  renameSync(tmp, STORE_FILE)
+}
+
+function currentConversation(): Conversation {
+  return store.conversations.find(c => c.id === store.current)!
+}
+
+function conversationList() {
+  return {
+    current: store.current,
+    conversations: [...store.conversations]
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .map(c => ({ id: c.id, title: c.title, updatedAt: c.updatedAt, count: c.messages.length })),
+  }
+}
+
+function remember(conversation: Conversation, role: 'user' | 'assistant', text: string) {
+  const now = new Date().toISOString()
+  conversation.messages.push({ role, text, ts: now })
+  if (conversation.messages.length > KEPT_MESSAGES) conversation.messages.splice(0, conversation.messages.length - KEPT_MESSAGES)
+  conversation.updatedAt = now
+  if (role === 'user' && conversation.title === 'New conversation') {
+    conversation.title = text.length > 48 ? `${text.slice(0, 48).trimEnd()}…` : text
+  }
+  saveStore()
+}
+
+// ── Phone connections ───────────────────────────────────────────────────────
 type WireOut =
-  | { type: 'reply'; id: string; text: string; audio_url?: string }
+  | { type: 'reply'; id: string; text: string; audio_url?: string; conversation: string }
   | { type: 'status'; status: string }
-  | { type: 'thinking'; text: string }
+  | { type: 'capture'; id: string }
+  | { type: 'conversation'; id: string; title: string }
 
 const clients = new Set<ServerWebSocket<unknown>>()
 let seq = 0
-
-// Activity log (last 50 messages)
-type ActivityEntry = { ts: string; direction: 'in' | 'out'; source: string; text: string; hasImage?: boolean }
-const activityLog: ActivityEntry[] = []
-function logActivity(entry: ActivityEntry) {
-  activityLog.unshift(entry)
-  if (activityLog.length > 50) activityLog.length = 50
-}
-
 function nextId() { return `vc${Date.now()}-${++seq}` }
 
 function broadcast(m: WireOut) {
@@ -104,375 +158,345 @@ function broadcast(m: WireOut) {
   for (const ws of clients) if (ws.readyState === 1) ws.send(data)
 }
 
-function log(msg: string) {
-  process.stderr.write(`[visionclaude] ${msg}\n`)
-}
+// ── Voice ───────────────────────────────────────────────────────────────────
+let ttsAvailable = false
 
-// ── ElevenLabs TTS ──────────────────────────────────────────────────────────
 async function generateTTS(text: string): Promise<string | undefined> {
-  if (!ELEVENLABS_KEY) return undefined
   try {
-    const resp = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${ELEVENLABS_VOICE}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'xi-api-key': ELEVENLABS_KEY,
-        },
-        body: JSON.stringify({
-          text: text.slice(0, 2000),
-          model_id: ELEVENLABS_MODEL,
-          voice_settings: { stability: 0.5, similarity_boost: 0.75 },
-        }),
-      }
-    )
-    if (!resp.ok) {
-      log(`TTS error: ${resp.status}`)
-      return undefined
-    }
-    mkdirSync(OUTBOX_DIR, { recursive: true })
-    const buf = Buffer.from(await resp.arrayBuffer())
+    const resp = await fetch(TTS_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text: text.slice(0, 3000) }),
+      signal: AbortSignal.timeout(30_000),
+    })
+    if (!resp.ok) throw new Error(`status ${resp.status}`)
     const name = `tts-${Date.now()}.mp3`
-    writeFileSync(join(OUTBOX_DIR, name), buf)
+    writeFileSync(join(OUTBOX_DIR, name), Buffer.from(await resp.arrayBuffer()))
+    ttsAvailable = true
     return `/files/${name}`
   } catch (e) {
-    log(`TTS error: ${e}`)
+    if (ttsAvailable) log(`voice unavailable: ${e}`)
+    ttsAvailable = false
     return undefined
   }
 }
 
-// ── MCP Channel Server ──────────────────────────────────────────────────────
-const mcp = new Server(
-  { name: 'visionclaude', version: '1.0.0' },
-  {
-    capabilities: {
-      tools: {},
-      experimental: { 'claude/channel': {} },
-    },
-    instructions: [
-      'VisionClaude bridges an iOS app with camera, voice, and Meta Ray-Ban glasses.',
-      '',
-      'Messages arrive as <channel source="visionclaude" ...>.',
-      'If the tag has a file_path attribute, Read that file — it is an image from the phone camera or glasses.',
-      '',
-      'IMPORTANT VISION INSTRUCTIONS:',
-      '- When an image is attached, ALWAYS describe what you see with high specificity.',
-      '- Read all visible text exactly (signs, screens, labels, brands, prices).',
-      '- Use proper nouns: "silver MacBook Pro" not "a laptop", "iPhone 15 Pro" not "a phone".',
-      '- Note spatial relationships: "to the left of", "behind the", "on top of".',
-      '- Be conversational — the user is wearing glasses or holding a phone, speak naturally.',
-      '',
-      'Reply ONLY through the reply tool — your transcript output never reaches the iOS app.',
-      'Keep replies concise (1-3 sentences) for voice responses unless asked for detail.',
-      `The iOS app connects via WebSocket at ws://localhost:${PORT}/ws.`,
-    ].join('\n'),
-  },
-)
+// ── Photos on request ───────────────────────────────────────────────────────
+const pendingPhotos = new Map<string, (path: string | undefined) => void>()
 
-// ── Tools: reply + reply_with_voice ─────────────────────────────────────────
-mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
-  tools: [
-    {
-      name: 'reply',
-      description: 'Send a text reply to the VisionClaude iOS app. If ElevenLabs is configured, TTS audio is generated automatically.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          text: { type: 'string', description: 'The reply text' },
-          reply_to: { type: 'string', description: 'Message ID to reply to (optional)' },
-          files: { type: 'array', items: { type: 'string' }, description: 'File paths to attach' },
-        },
-        required: ['text'],
-      },
-    },
-    {
-      name: 'edit_message',
-      description: 'Edit a previously sent reply.',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          message_id: { type: 'string' },
-          text: { type: 'string' },
-        },
-        required: ['message_id', 'text'],
-      },
-    },
-  ],
-}))
-
-mcp.setRequestHandler(CallToolRequestSchema, async req => {
-  const args = (req.params.arguments ?? {}) as Record<string, unknown>
-  try {
-    switch (req.params.name) {
-      case 'reply': {
-        const text = args.text as string
-        const id = nextId()
-
-        // Generate TTS audio in parallel
-        const audioPromise = generateTTS(text)
-
-        // Handle file attachments
-        const files = (args.files as string[] | undefined) ?? []
-        if (files[0]) {
-          mkdirSync(OUTBOX_DIR, { recursive: true })
-          const ext = extname(files[0]).toLowerCase()
-          const out = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`
-          copyFileSync(files[0], join(OUTBOX_DIR, out))
-        }
-
-        const audioUrl = await audioPromise
-        broadcast({ type: 'reply', id, text, audio_url: audioUrl })
-        logActivity({ ts: new Date().toISOString(), direction: 'out', source: 'claude', text: text.slice(0, 100) })
-        log(`→ reply: ${text.slice(0, 80)}${text.length > 80 ? '...' : ''}`)
-
-        return { content: [{ type: 'text', text: `sent ${id}${audioUrl ? ' (with audio)' : ''}` }] }
-      }
-
-      case 'edit_message': {
-        broadcast({ type: 'reply', id: args.message_id as string, text: args.text as string })
-        return { content: [{ type: 'text', text: 'ok' }] }
-      }
-
-      default:
-        return { content: [{ type: 'text', text: `unknown: ${req.params.name}` }], isError: true }
-    }
-  } catch (err) {
-    return {
-      content: [{ type: 'text', text: `${req.params.name}: ${err instanceof Error ? err.message : err}` }],
-      isError: true,
-    }
-  }
-})
-
-// Connect MCP over stdio
-await mcp.connect(new StdioServerTransport())
-
-// ── Deliver messages from iOS to Claude ─────────────────────────────────────
-function deliver(
-  id: string,
-  text: string,
-  source: 'iphone' | 'rayban',
-  image?: { path: string; name: string }
-): void {
-  void mcp.notification({
-    method: 'notifications/claude/channel',
-    params: {
-      content: text || (image ? `(image from ${source})` : '(empty)'),
-      meta: {
-        chat_id: source,
-        message_id: id,
-        user: 'phone',
-        source,
-        ts: new Date().toISOString(),
-        ...(image ? { file_path: image.path } : {}),
-      },
-    },
+function requestPhoto(): Promise<string | undefined> {
+  if (clients.size === 0) return Promise.resolve(undefined)
+  const id = nextId()
+  return new Promise(resolve => {
+    const timer = setTimeout(() => {
+      pendingPhotos.delete(id)
+      resolve(undefined)
+    }, PHOTO_TIMEOUT_MS)
+    pendingPhotos.set(id, path => {
+      clearTimeout(timer)
+      pendingPhotos.delete(id)
+      resolve(path)
+    })
+    broadcast({ type: 'capture', id })
   })
-  log(`← ${source}: ${text.slice(0, 60)}${image ? ` [+image: ${image.name}]` : ''}`)
 }
 
-// ── HTTP + WebSocket Server ─────────────────────────────────────────────────
+// ── Claude Code session for the current conversation ────────────────────────
+type Turn = { conversationId: string; timer: ReturnType<typeof setTimeout> }
+type Session = { conversationId: string; proc: Subprocess<'pipe', 'pipe', 'inherit'>; turns: Turn[]; lastMode: string }
+
+let session: Session | undefined
+let modelName = MODEL
+
+function finishTurn(target: Session, text: string, failed: boolean) {
+  const turn = target.turns.shift()
+  if (!turn) return
+  clearTimeout(turn.timer)
+  const conversation = store.conversations.find(c => c.id === turn.conversationId)
+  if (conversation && !failed) {
+    conversation.started = true
+    remember(conversation, 'assistant', text)
+  }
+  log(`→ ${text.slice(0, 80)}`)
+  void generateTTS(text).then(audioUrl => {
+    broadcast({ type: 'reply', id: nextId(), text, audio_url: audioUrl, conversation: turn.conversationId })
+  })
+}
+
+async function readSession(target: Session) {
+  const decoder = new TextDecoder()
+  let buffered = ''
+  for await (const chunk of target.proc.stdout) {
+    buffered += decoder.decode(chunk, { stream: true })
+    let newline: number
+    while ((newline = buffered.indexOf('\n')) >= 0) {
+      const line = buffered.slice(0, newline).trim()
+      buffered = buffered.slice(newline + 1)
+      if (!line) continue
+      let event: any
+      try { event = JSON.parse(line) } catch { continue }
+      if (event.type === 'system' && event.subtype === 'init' && event.model) modelName = event.model
+      if (event.type === 'result') {
+        const failed = !!event.is_error
+        const text = typeof event.result === 'string' && event.result.trim()
+          ? event.result.trim()
+          : 'Sorry, I could not answer that.'
+        finishTurn(target, failed ? 'Sorry, something went wrong on my side. Try again.' : text, failed)
+        if (failed) log(`claude error: ${String(event.result ?? event.subtype).slice(0, 200)}`)
+      }
+    }
+  }
+  await target.proc.exited
+  log(`claude session ended (${target.conversationId.slice(0, 8)})`)
+  if (session === target) session = undefined
+  while (target.turns.length) finishTurn(target, 'Sorry, I lost the connection to Claude. Try again.', true)
+}
+
+function startSession(conversation: Conversation): Session {
+  const args = [
+    CLAUDE_BIN, '-p',
+    '--input-format', 'stream-json',
+    '--output-format', 'stream-json',
+    '--verbose',
+    '--mcp-config', MCP_CONFIG_FILE,
+    '--strict-mcp-config',
+    '--tools', 'WebSearch,WebFetch',
+    '--allowedTools', 'mcp__glasses__look,WebSearch,WebFetch',
+    '--append-system-prompt', SYSTEM_PROMPT,
+    ...(MODEL ? ['--model', MODEL] : []),
+    ...(conversation.started ? ['--resume', conversation.id] : ['--session-id', conversation.id]),
+  ]
+  const proc = Bun.spawn(args, { cwd: WORK_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
+  const started: Session = { conversationId: conversation.id, proc, turns: [], lastMode: '' }
+  log(`claude session started (${conversation.id.slice(0, 8)}, ${conversation.started ? 'resumed' : 'new'})`)
+  void readSession(started)
+  return started
+}
+
+function stopSession() {
+  const old = session
+  session = undefined
+  if (!old) return
+  try { old.proc.stdin.end() } catch {}
+  setTimeout(() => { try { old.proc.kill() } catch {} }, 2000)
+}
+
+function ensureSession(): Session {
+  const conversation = currentConversation()
+  if (session && session.conversationId !== conversation.id) stopSession()
+  if (!session) session = startSession(conversation)
+  return session
+}
+
+function selectConversation(id: string): Conversation | undefined {
+  const conversation = store.conversations.find(c => c.id === id)
+  if (!conversation) return undefined
+  if (store.current !== id) {
+    store.current = id
+    saveStore()
+    ensureSession()
+  }
+  broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
+  return conversation
+}
+
+function deliver(text: string, mode: string | undefined, imagePath?: string) {
+  const conversation = currentConversation()
+  const target = ensureSession()
+  const spoken = text.trim() || '(no words)'
+  remember(conversation, 'user', spoken)
+  broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
+
+  const content: unknown[] = []
+  if (imagePath) {
+    content.push({
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/jpeg', data: readFileSync(imagePath).toString('base64') },
+    })
+  }
+  const modeNote = mode && mode !== target.lastMode ? `[The user set this mode: ${mode}]\n\n` : ''
+  if (mode) target.lastMode = mode
+  content.push({ type: 'text', text: `${modeNote}${spoken}` })
+
+  const timer = setTimeout(() => {
+    if (target.turns[0]?.timer === timer) {
+      log('claude did not answer in time; restarting the session')
+      if (session === target) session = undefined
+      try { target.proc.kill() } catch {}
+    }
+  }, REPLY_TIMEOUT_MS)
+  target.turns.push({ conversationId: conversation.id, timer })
+  target.proc.stdin.write(`${JSON.stringify({ type: 'user', message: { role: 'user', content } })}\n`)
+  target.proc.stdin.flush()
+  log(`← ${spoken.slice(0, 80)}${imagePath ? ' [+image]' : ''}`)
+}
+
+// Messages from app versions that prefix the mode prompt: "[Mode: X] prompt\n\nUser: words"
+function splitLegacyText(raw: string): { text: string; mode?: string } {
+  const match = raw.match(/^\[Mode: ([^\]]+)\] ([\s\S]*?)\n\nUser: ([\s\S]*)$/)
+  if (!match) return { text: raw }
+  return { text: match[3], mode: `${match[1]}. ${match[2]}` }
+}
+
+function saveImage(bytes: Buffer, label: string): string {
+  const path = join(INBOX_DIR, `${Date.now()}-${label}.jpg`)
+  writeFileSync(path, bytes)
+  return path
+}
+
+// ── HTTP + WebSocket ────────────────────────────────────────────────────────
 function mime(ext: string) {
   const m: Record<string, string> = {
     '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
-    '.gif': 'image/gif', '.webp': 'image/webp', '.mp3': 'audio/mpeg',
-    '.mp4': 'video/mp4', '.pdf': 'application/pdf', '.txt': 'text/plain',
+    '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.txt': 'text/plain',
   }
   return m[ext] ?? 'application/octet-stream'
 }
 
+function isLoopback(req: Request): boolean {
+  const host = req.headers.get('host') ?? ''
+  return host.startsWith('localhost') || host.startsWith('127.0.0.1')
+}
+
 Bun.serve({
   port: PORT,
-  hostname: '0.0.0.0',  // allow LAN connections from phone
+  hostname: '0.0.0.0',
+  idleTimeout: 60,
   async fetch(req, server) {
     const url = new URL(req.url)
+    const path = url.pathname
 
-    // ── WebSocket upgrade ───────────────────────────────────────────────
-    if (url.pathname === '/ws') {
+    if (path === '/ws') {
       if (!checkAuth(req)) return unauthorized()
       if (server.upgrade(req)) return
       return new Response('upgrade failed', { status: 400 })
     }
 
-    // ── Health check (no auth — just a ping) ─────────────────────────
-    if (url.pathname === '/health') {
+    if (path === '/health') {
+      const conversation = currentConversation()
       return Response.json({
         status: 'ok',
         mode: 'channel',
         clients: clients.size,
-        tts: !!ELEVENLABS_KEY,
+        tts: ttsAvailable,
         auth: 'required',
+        model: modelName || 'default',
+        conversation: conversation.title,
       })
     }
 
-    // ── Local IP endpoint ─────────────────────────────────────────────
-    if (url.pathname === '/local-ip') {
-      const nets = networkInterfaces()
+    if (path === '/local-ip') {
       const ips: string[] = []
-      for (const name of Object.keys(nets)) {
-        for (const net of nets[name] ?? []) {
-          if (net.family === 'IPv4' && !net.internal) ips.push(net.address)
-        }
+      for (const nets of Object.values(networkInterfaces())) {
+        for (const net of nets ?? []) if (net.family === 'IPv4' && !net.internal) ips.push(net.address)
       }
       return Response.json({ ips, preferred: ips[0] ?? 'unknown' })
     }
 
-    // ── Token endpoint (localhost only — so user can grab it) ────────
-    if (url.pathname === '/token') {
-      const reqHost = req.headers.get('host') ?? ''
-      const isLocal = reqHost.startsWith('localhost') || reqHost.startsWith('127.0.0.1')
-      if (!isLocal) {
-        return Response.json({ error: 'token only available from localhost' }, { status: 403 })
-      }
+    if (path === '/token') {
+      if (!isLoopback(req)) return Response.json({ error: 'token only available from localhost' }, { status: 403 })
       return Response.json({ token: CHANNEL_TOKEN })
     }
 
-    // ── Serve files (TTS audio, attachments) ────────────────────────────
-    if (url.pathname.startsWith('/files/')) {
-      const f = url.pathname.slice(7)
+    if (path.startsWith('/files/')) {
+      const f = path.slice(7)
       if (f.includes('..') || f.includes('/')) return new Response('bad', { status: 400 })
       try {
         return new Response(readFileSync(join(OUTBOX_DIR, f)), {
-          headers: {
-            'content-type': mime(extname(f).toLowerCase()),
-            'access-control-allow-origin': '*',
-          },
+          headers: { 'content-type': mime(extname(f).toLowerCase()) },
         })
       } catch {
         return new Response('404', { status: 404 })
       }
     }
 
-    // ── Auth-protected endpoints ────────────────────────────────────────
-    if (['/upload', '/message', '/files/'].some(p => url.pathname.startsWith(p)) && !checkAuth(req)) {
-      return unauthorized()
+    if (path === '/') {
+      const page = join(import.meta.dir, 'status.html')
+      if (existsSync(page)) {
+        return new Response(readFileSync(page, 'utf8'), { headers: { 'content-type': 'text/html; charset=utf-8' } })
+      }
+      return new Response('VisionClaude server', { status: 200 })
     }
 
-    // ── Image upload from iOS app ───────────────────────────────────────
-    if (url.pathname === '/upload' && req.method === 'POST') {
-      return (async () => {
-        const form = await req.formData()
-        const id = String(form.get('id') ?? nextId())
-        const text = String(form.get('text') ?? '')
-        const source = (String(form.get('source') ?? 'iphone')) as 'iphone' | 'rayban'
-        const f = form.get('image') ?? form.get('file')
+    if (!checkAuth(req)) return unauthorized()
 
-        let image: { path: string; name: string } | undefined
-        if (f instanceof File && f.size > 0) {
-          mkdirSync(INBOX_DIR, { recursive: true })
-          const ext = extname(f.name).toLowerCase() || '.jpg'
-          const path = join(INBOX_DIR, `${Date.now()}-${source}${ext}`)
-          writeFileSync(path, Buffer.from(await f.arrayBuffer()))
-          image = { path, name: f.name }
-          log(`📷 saved ${source} image: ${path} (${(f.size / 1024).toFixed(0)}KB)`)
-        }
+    // The look tool asks for one photo from the phone.
+    if (path === '/internal/look' && req.method === 'POST') {
+      if (!isLoopback(req)) return new Response('forbidden', { status: 403 })
+      const photo = await requestPhoto()
+      if (!photo) return Response.json({ error: 'no photo arrived from the phone' }, { status: 504 })
+      return Response.json({ path: photo })
+    }
 
-        deliver(id, text, source, image)
+    // The phone answers a capture request.
+    if (path === '/photo' && req.method === 'POST') {
+      const id = url.searchParams.get('id') ?? ''
+      const resolve = pendingPhotos.get(id)
+      const bytes = Buffer.from(await req.arrayBuffer())
+      if (!resolve) return Response.json({ error: 'not waiting for this photo' }, { status: 410 })
+      if (bytes.length === 0) {
+        resolve(undefined)
         return new Response(null, { status: 204 })
-      })()
-    }
-
-    // ── Text-only message via POST ──────────────────────────────────────
-    if (url.pathname === '/message' && req.method === 'POST') {
-      return (async () => {
-        const body = await req.json() as { text?: string; source?: string; id?: string }
-        const id = body.id ?? nextId()
-        const source = (body.source ?? 'iphone') as 'iphone' | 'rayban'
-        const text = body.text ?? ''
-        deliver(id, text, source)
-        logActivity({ ts: new Date().toISOString(), direction: 'in', source, text: text.slice(0, 100) })
-        return Response.json({ ok: true, id, delivered_to: clients.size, clients: clients.size })
-      })()
-    }
-
-    // ── Activity log ─────────────────────────────────────────────────────
-    if (url.pathname === '/activity') {
-      if (!checkAuth(req)) return unauthorized()
-      return Response.json({ activity: activityLog })
-    }
-
-    // ── Send iMessage/SMS via AppleScript ──────────────────────────────
-    if (url.pathname === '/send-sms' && req.method === 'POST') {
-      if (!checkAuth(req)) return unauthorized()
-      try {
-        const body = await req.json() as { phone?: string; message?: string }
-        if (!body.phone || !body.message) {
-          return Response.json({ error: 'missing phone or message' }, { status: 400 })
-        }
-        // Support both phone numbers and email addresses (Apple ID)
-        const recipient = body.phone.includes('@')
-          ? body.phone.trim()  // email — use as-is
-          : body.phone.replace(/[^0-9+]/g, '')  // phone — strip non-numeric
-        const msg = body.message.replace(/\\/g, '\\\\').replace(/"/g, '\\"') // escape for AppleScript
-        const script = `
-          tell application "Messages"
-            set targetService to 1st service whose service type = iMessage
-            set targetBuddy to buddy "${recipient}" of targetService
-            send "${msg}" to targetBuddy
-          end tell
-        `
-        const proc = Bun.spawn(['osascript', '-e', script], { stderr: 'pipe', stdout: 'pipe' })
-        const exitCode = await proc.exited
-        if (exitCode === 0) {
-          logActivity({ ts: new Date().toISOString(), direction: 'out', source: 'imessage', text: `→ ${recipient}: ${body.message.slice(0, 60)}` })
-          return Response.json({ ok: true, method: 'imessage' })
-        } else {
-          const stderr = await new Response(proc.stderr).text()
-          return Response.json({ ok: false, error: stderr.trim() || 'AppleScript failed' }, { status: 500 })
-        }
-      } catch (e) {
-        return Response.json({ error: String(e) }, { status: 500 })
       }
+      const saved = saveImage(bytes, 'look')
+      log(`photo received (${(bytes.length / 1024).toFixed(0)}KB)`)
+      resolve(saved)
+      return new Response(null, { status: 204 })
     }
 
-    // ── CORS preflight ──────────────────────────────────────────────────
-    if (req.method === 'OPTIONS') {
-      return new Response(null, {
-        headers: {
-          'access-control-allow-origin': '*',
-          'access-control-allow-methods': 'GET, POST, OPTIONS',
-          'access-control-allow-headers': 'content-type',
-        },
-      })
+    if (path === '/conversations' && req.method === 'GET') {
+      return Response.json(conversationList())
     }
 
-    // ── Save ElevenLabs key ─────────────────────────────────────────────
-    if (url.pathname === '/config/tts' && req.method === 'POST') {
-      if (!checkAuth(req)) return unauthorized()
-      try {
-        const body = await req.json() as { key?: string }
-        if (!body.key) return Response.json({ error: 'missing key' }, { status: 400 })
-        mkdirSync(STATE_DIR, { recursive: true })
-        // Read existing .env, update or add ELEVENLABS_API_KEY
-        let envContent = ''
-        try { envContent = readFileSync(ENV_FILE, 'utf8') } catch {}
-        if (envContent.includes('ELEVENLABS_API_KEY=')) {
-          envContent = envContent.replace(/ELEVENLABS_API_KEY=.*/, `ELEVENLABS_API_KEY=${body.key}`)
-        } else {
-          envContent += `\nELEVENLABS_API_KEY=${body.key}`
-        }
-        writeFileSync(ENV_FILE, envContent.trim() + '\n')
-        // Update in-memory key immediately — no restart needed
-        ELEVENLABS_KEY = body.key
-        process.env.ELEVENLABS_API_KEY = body.key
-        log(`🎙 ElevenLabs key updated (live, no restart needed)`)
-        return Response.json({ ok: true, applied: true })
-      } catch (e) {
-        return Response.json({ error: String(e) }, { status: 500 })
+    if (path === '/conversations' && req.method === 'POST') {
+      const existingEmpty = store.conversations.find(c => !c.started && c.messages.length === 0)
+      const conversation = existingEmpty ?? newConversation()
+      if (!existingEmpty) store.conversations.push(conversation)
+      conversation.updatedAt = new Date().toISOString()
+      saveStore()
+      selectConversation(conversation.id)
+      return Response.json({ ...conversationList(), messages: [] })
+    }
+
+    if (path === '/conversations/select' && req.method === 'POST') {
+      const body = await req.json() as { id?: string }
+      const conversation = selectConversation(body.id ?? '')
+      if (!conversation) return Response.json({ error: 'no such conversation' }, { status: 404 })
+      return Response.json({ ...conversationList(), messages: conversation.messages })
+    }
+
+    if (path === '/conversations/delete' && req.method === 'POST') {
+      const body = await req.json() as { id?: string }
+      const index = store.conversations.findIndex(c => c.id === body.id)
+      if (index < 0) return Response.json({ error: 'no such conversation' }, { status: 404 })
+      store.conversations.splice(index, 1)
+      if (store.conversations.length === 0) store.conversations.push(newConversation())
+      if (!store.conversations.some(c => c.id === store.current)) {
+        const latest = [...store.conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+        store.current = latest.id
+        stopSession()
       }
+      saveStore()
+      const conversation = currentConversation()
+      broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
+      return Response.json({ ...conversationList(), messages: conversation.messages })
     }
 
-    // ── Root: show status page ──────────────────────────────────────────
-    if (url.pathname === '/') {
-      try {
-        const html = readFileSync(join(import.meta.dir, 'status.html'), 'utf8')
-        return new Response(html, {
-          headers: { 'content-type': 'text/html; charset=utf-8' },
-        })
-      } catch {
-        return new Response('Status page not found', { status: 500 })
-      }
+    // Message with an attached image (older app versions send one with every question).
+    if (path === '/upload' && req.method === 'POST') {
+      const form = await req.formData()
+      const { text, mode } = splitLegacyText(String(form.get('text') ?? ''))
+      const f = form.get('image') ?? form.get('file')
+      const image = f instanceof File && f.size > 0 ? saveImage(Buffer.from(await f.arrayBuffer()), 'upload') : undefined
+      deliver(text, String(form.get('mode') ?? '') || mode, image)
+      return new Response(null, { status: 204 })
+    }
+
+    if (path === '/message' && req.method === 'POST') {
+      const body = await req.json() as { text?: string; mode?: string }
+      const { text, mode } = splitLegacyText(body.text ?? '')
+      deliver(text, body.mode || mode)
+      return Response.json({ ok: true, clients: clients.size })
     }
 
     return new Response('404', { status: 404 })
@@ -481,56 +505,28 @@ Bun.serve({
   websocket: {
     open: ws => {
       clients.add(ws)
-      log(`📱 client connected (${clients.size} total)`)
+      log(`phone connected (${clients.size} total)`)
+      const conversation = currentConversation()
       ws.send(JSON.stringify({ type: 'status', status: 'connected' }))
+      ws.send(JSON.stringify({ type: 'conversation', id: conversation.id, title: conversation.title }))
+      ensureSession()
     },
     close: ws => {
       clients.delete(ws)
-      log(`📱 client disconnected (${clients.size} total)`)
+      log(`phone disconnected (${clients.size} total)`)
     },
     message: (_, raw) => {
       try {
-        const msg = JSON.parse(String(raw)) as {
-          id?: string
-          text?: string
-          source?: string
-          image?: string  // base64
-        }
-        const id = msg.id ?? nextId()
-        const source = (msg.source ?? 'iphone') as 'iphone' | 'rayban'
-
-        // If image is included as base64, save to disk
-        let image: { path: string; name: string } | undefined
-        if (msg.image) {
-          mkdirSync(INBOX_DIR, { recursive: true })
-          const buf = Buffer.from(msg.image, 'base64')
-          const path = join(INBOX_DIR, `${Date.now()}-${source}.jpg`)
-          writeFileSync(path, buf)
-          image = { path, name: `${source}-frame.jpg` }
-          log(`📷 saved ${source} frame via WS (${(buf.length / 1024).toFixed(0)}KB)`)
-        }
-
-        if (msg.text?.trim() || image) {
-          deliver(id, msg.text?.trim() ?? '', source, image)
-        }
+        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string }
+        const image = msg.image ? saveImage(Buffer.from(msg.image, 'base64'), 'ws') : undefined
+        const { text, mode } = splitLegacyText(msg.text?.trim() ?? '')
+        if (text || image) deliver(text, msg.mode || mode, image)
       } catch (e) {
-        log(`WS parse error: ${e}`)
+        log(`bad message from phone: ${e}`)
       }
     },
   },
 })
 
-log(`🚀 VisionClaude channel running on http://0.0.0.0:${PORT}`)
-log(`   WebSocket: ws://localhost:${PORT}/ws`)
-log(`   Health:    http://localhost:${PORT}/health`)
-log(`   Upload:    POST http://localhost:${PORT}/upload`)
-log(`   TTS:       ${ELEVENLABS_KEY ? '✅ ElevenLabs configured' : '❌ No ElevenLabs key'}`)
-log(``)
-log(`   🔐 Channel Token: ${CHANNEL_TOKEN}`)
-log(`   Dashboard:  http://localhost:${PORT}`)
-log(`   Enter token in iOS app → Settings → Channel Token`)
-
-// Auto-open dashboard in default browser
-if (process.platform === 'darwin') {
-  Bun.spawn(['open', `http://localhost:${PORT}`], { stdout: 'ignore', stderr: 'ignore' })
-}
+void generateTTS('Ready.').then(url => log(`voice: ${url ? 'local voice ready' : 'not running, the phone will use its own voice'}`))
+log(`listening on http://0.0.0.0:${PORT}`)

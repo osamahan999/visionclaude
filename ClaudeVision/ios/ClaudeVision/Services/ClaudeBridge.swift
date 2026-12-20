@@ -20,6 +20,8 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     var onStatus: ((String) -> Void)?
     var onThinking: ((String) -> Void)?
     var onDisconnect: (() -> Void)?
+    var onCaptureRequest: ((String) -> Void)?        // (capture id)
+    var onConversation: ((String, String) -> Void)?  // (id, title)
 
     private var webSocket: URLSessionWebSocketTask?
     private var urlSession: URLSession?
@@ -140,6 +142,16 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                 print("[Bridge] Reply: \(replyText.prefix(80))...")
                 self.onReply?(replyText, fullAudioUrl)
 
+            case "capture":
+                if let captureId = json["id"] as? String {
+                    self.onCaptureRequest?(captureId)
+                }
+
+            case "conversation":
+                if let conversationId = json["id"] as? String {
+                    self.onConversation?(conversationId, json["title"] as? String ?? "")
+                }
+
             case "thinking":
                 let thinkText = json["text"] as? String ?? ""
                 self.onThinking?(thinkText)
@@ -153,7 +165,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     // MARK: - Send Messages
 
     /// Send text + optional image via WebSocket (channel mode)
-    func sendMessage(text: String, image: Data? = nil, source: String = "iphone") {
+    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode: String? = nil) {
         guard mode == .channel else {
             // Fallback to REST
             Task { try? await chatREST(text: text, images: image.map { [$0] } ?? []) }
@@ -168,6 +180,9 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
 
         if let imageData = image {
             payload["image"] = imageData.base64EncodedString()
+        }
+        if let mode {
+            payload["mode"] = mode
         }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
@@ -218,6 +233,72 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
             throw ClaudeBridgeError.serverError(statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0, message: "Upload failed")
         }
         print("[Bridge] Uploaded \(source) image (\(image.count / 1024)KB)")
+    }
+
+    // MARK: - Photos on request
+
+    /// Answer a capture request from the server. An empty body tells it no photo is available.
+    func uploadPhoto(captureId: String, image: Data?) async {
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = config.gatewayHost
+        components.port = config.gatewayPort
+        components.path = "/photo"
+        components.queryItems = [URLQueryItem(name: "id", value: captureId)]
+        guard let url = components.url else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+        if !config.channelToken.isEmpty {
+            request.setValue("Bearer \(config.channelToken)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = image ?? Data()
+        do {
+            _ = try await URLSession.shared.data(for: request)
+            print("[Bridge] Sent requested photo (\((image?.count ?? 0) / 1024)KB)")
+        } catch {
+            print("[Bridge] Photo upload failed: \(error)")
+        }
+    }
+
+    // MARK: - Conversations
+
+    private func conversationCall(_ path: String, body: [String: String]? = nil) async throws -> ConversationListResponse {
+        let url = URL(string: "http://\(config.gatewayHost):\(config.gatewayPort)\(path)")!
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 15
+        if !config.channelToken.isEmpty {
+            request.setValue("Bearer \(config.channelToken)", forHTTPHeaderField: "Authorization")
+        }
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw ClaudeBridgeError.serverError(
+                statusCode: (response as? HTTPURLResponse)?.statusCode ?? 0,
+                message: "Conversation request failed"
+            )
+        }
+        return try JSONDecoder().decode(ConversationListResponse.self, from: data)
+    }
+
+    func listConversations() async throws -> ConversationListResponse {
+        try await conversationCall("/conversations")
+    }
+
+    func newConversation() async throws -> ConversationListResponse {
+        try await conversationCall("/conversations", body: [:])
+    }
+
+    func selectConversation(id: String) async throws -> ConversationListResponse {
+        try await conversationCall("/conversations/select", body: ["id": id])
+    }
+
+    func deleteConversation(id: String) async throws -> ConversationListResponse {
+        try await conversationCall("/conversations/delete", body: ["id": id])
     }
 
     // MARK: - Gateway Mode (REST fallback)

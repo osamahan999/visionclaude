@@ -43,6 +43,11 @@ class SessionViewModel: ObservableObject {
     // Mode system
     @Published var modeManager = ModeManager()
 
+    // Conversations (each one is a Claude session on the server)
+    @Published var conversations: [ConversationSummary] = []
+    @Published var currentConversationId: String?
+    @Published var currentConversationTitle: String = ""
+
     // QR/Barcode toast
     @Published var codeToastMessage: String?
     @Published var codeToastDetectedCode: DetectedCode?
@@ -52,6 +57,10 @@ class SessionViewModel: ObservableObject {
     let cameraManager = CameraManager()
     let rayBanManager = RayBanManager()
     private var cancellables = Set<AnyCancellable>()
+
+    // Conversation mode: while true, the mic reopens by itself whenever nothing else is happening.
+    private var wantsListening = false
+    private var listeningWatchdog: Timer?
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
         self.config = config
@@ -87,6 +96,10 @@ class SessionViewModel: ObservableObject {
         bridge.$mode
             .receive(on: RunLoop.main)
             .assign(to: &$connectionMode)
+
+        listeningWatchdog = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.keepListening() }
+        }
     }
 
     // MARK: - Bridge Callbacks
@@ -124,9 +137,27 @@ class SessionViewModel: ObservableObject {
                 if status == "connected" {
                     self.state = .idle
                     self.errorMessage = nil
+                    self.wantsListening = true
                     try? AudioSessionManager.shared.configureForVoiceChat()
                     self.startActiveFrameSource()
+                    await self.loadCurrentConversation()
                 }
+            }
+        }
+
+        // Claude asked to see: take one photo and send it
+        bridge.onCaptureRequest = { [weak self] captureId in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let photo = await self.capturePhotoForLook()
+                await self.bridge.uploadPhoto(captureId: captureId, image: photo)
+            }
+        }
+
+        bridge.onConversation = { [weak self] id, title in
+            Task { @MainActor [weak self] in
+                self?.currentConversationId = id
+                self?.currentConversationTitle = title
             }
         }
 
@@ -206,6 +237,7 @@ class SessionViewModel: ObservableObject {
     }
 
     func disconnect() {
+        wantsListening = false
         speechManager.stopListening()
         speechManager.stopSpeaking()
         cameraManager.stop()
@@ -277,10 +309,28 @@ class SessionViewModel: ObservableObject {
 
     func toggleListening() {
         if speechManager.isListening {
+            wantsListening = false
             speechManager.stopListening()
             state = .idle
         } else {
+            wantsListening = true
             startListening()
+        }
+    }
+
+    /// Reopen the mic when it closed by itself: recognition timed out, the audio route changed,
+    /// or the input was not ready yet. Runs once a second and fails quietly until it works.
+    private func keepListening() {
+        guard wantsListening, isConnected, !isProcessing,
+              !speechManager.isListening, !speechManager.isSpeaking else { return }
+        do {
+            try speechManager.startListening()
+            state = .listening
+            if errorMessage?.hasPrefix("Mic:") == true {
+                errorMessage = nil
+            }
+        } catch {
+            state = .idle
         }
     }
 
@@ -335,47 +385,19 @@ class SessionViewModel: ObservableObject {
         state = .thinking
         errorMessage = nil
 
-        // Prepend mode system prompt as context
-        let modeContext = modeManager.activeMode.systemPrompt
-        let fullText = "[Mode: \(modeManager.activeMode.name)] \(modeContext)\n\nUser: \(text)"
-
-        // Grab latest frame
-        var image: Data?
-        let source: String
-        switch activeFrameSource {
-        case .iPhone:
-            image = cameraManager.consumeFrame()
-            source = "iphone"
-        case .rayBan:
-            if let photo = await rayBanManager.capturePhoto() {
-                image = photo
-            } else {
-                image = rayBanManager.consumeFrame()
-            }
-            source = "rayban"
-        }
+        // No photo is sent with a question. Claude asks for one (onCaptureRequest) when told to look.
+        let mode = "\(modeManager.activeMode.name). \(modeManager.activeMode.systemPrompt)"
+        let source = activeFrameSource == .rayBan ? "rayban" : "iphone"
 
         if bridge.mode == .channel {
-            // Channel mode: send via WebSocket or HTTP upload
-            if let imageData = image, imageData.count > 100_000 {
-                // Large images: use HTTP multipart (avoids base64 bloat)
-                do {
-                    try await bridge.uploadImage(text: fullText, image: imageData, source: source)
-                } catch {
-                    print("[Session] Upload error, falling back to WS: \(error)")
-                    bridge.sendMessage(text: fullText, image: imageData, source: source)
-                }
-            } else {
-                // Small images or text-only: send via WebSocket
-                bridge.sendMessage(text: fullText, image: image, source: source)
-            }
-            print("[Session] Sent to channel: \"\(text)\" with \(image != nil ? "image" : "no image") [mode: \(modeManager.activeMode.name)]")
+            bridge.sendMessage(text: text, source: source, mode: mode)
+            print("[Session] Sent to channel: \"\(text)\" [mode: \(modeManager.activeMode.name)]")
             // Reply comes back via onReply callback — don't set isProcessing = false here
 
         } else {
             // Gateway mode: REST fallback
             do {
-                let response = try await bridge.chatREST(text: fullText, images: image.map { [$0] } ?? [])
+                let response = try await bridge.chatREST(text: "[Mode: \(mode)]\n\nUser: \(text)")
                 transcript.append(TranscriptMessage(
                     role: .assistant,
                     text: response.text,
@@ -406,8 +428,79 @@ class SessionViewModel: ObservableObject {
     }
 
     func resetConversation() async {
-        transcript.removeAll()
-        bridge.resetConversation()
+        await startNewConversation()
+    }
+
+    // MARK: - Photos on request
+
+    private func capturePhotoForLook() async -> Data? {
+        switch activeFrameSource {
+        case .iPhone:
+            return cameraManager.consumeFrame()
+        case .rayBan:
+            if let photo = await rayBanManager.capturePhoto() {
+                return photo
+            }
+            return rayBanManager.consumeFrame()
+        }
+    }
+
+    // MARK: - Conversations
+
+    private func apply(_ response: ConversationListResponse) {
+        conversations = response.conversations
+        currentConversationId = response.current
+        currentConversationTitle = response.conversations.first { $0.id == response.current }?.title ?? ""
+        if let messages = response.messages {
+            transcript = messages.map {
+                TranscriptMessage(role: $0.role == "user" ? .user : .assistant, text: $0.text)
+            }
+        }
+    }
+
+    private func leaveCurrentExchange() {
+        speechManager.stopSpeaking()
+        isProcessing = false
         errorMessage = nil
+        if isConnected && state != .listening {
+            state = .idle
+        }
+    }
+
+    func refreshConversations() async {
+        guard let response = try? await bridge.listConversations() else { return }
+        apply(response)
+    }
+
+    private func loadCurrentConversation() async {
+        guard let list = try? await bridge.listConversations(),
+              let response = try? await bridge.selectConversation(id: list.current) else { return }
+        apply(response)
+    }
+
+    func startNewConversation() async {
+        leaveCurrentExchange()
+        do {
+            apply(try await bridge.newConversation())
+        } catch {
+            errorMessage = "Could not start a new conversation"
+        }
+    }
+
+    func selectConversation(_ id: String) async {
+        leaveCurrentExchange()
+        do {
+            apply(try await bridge.selectConversation(id: id))
+        } catch {
+            errorMessage = "Could not open that conversation"
+        }
+    }
+
+    func deleteConversation(_ id: String) async {
+        do {
+            apply(try await bridge.deleteConversation(id: id))
+        } catch {
+            errorMessage = "Could not delete that conversation"
+        }
     }
 }

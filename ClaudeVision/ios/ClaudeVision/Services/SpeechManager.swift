@@ -272,8 +272,8 @@ class SpeechManager: NSObject, ObservableObject {
 
     private func handleFinalResult() {
         let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
         stopListening()
+        guard !text.isEmpty else { return }
         onSpeechPause?(text)
     }
 

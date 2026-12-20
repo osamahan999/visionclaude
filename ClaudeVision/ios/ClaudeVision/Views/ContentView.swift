@@ -12,6 +12,7 @@ extension Color {
 struct ContentView: View {
     @StateObject private var viewModel = SessionViewModel()
     @State private var showSettings = false
+    @State private var showConversations = false
     @State private var textInput = ""
     @State private var hasRequestedPermissions = false
     @State private var isTextFieldFocused = false
@@ -128,6 +129,9 @@ struct ContentView: View {
                 onConnect: { Task { await viewModel.connect() } },
                 onConnectGlasses: { Task { await viewModel.connectGlasses() } }
             )
+        }
+        .sheet(isPresented: $showConversations) {
+            ConversationsView(viewModel: viewModel)
         }
         .onTapGesture {
             UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -500,12 +504,12 @@ struct ContentView: View {
             // Reset button
             Button {
                 triggerHaptic(.medium)
-                Task { await viewModel.resetConversation() }
+                showConversations = true
             } label: {
                 VStack(spacing: 4) {
-                    Image(systemName: "arrow.counterclockwise")
+                    Image(systemName: "bubble.left.and.bubble.right")
                         .font(.system(size: 18, weight: .medium))
-                    Text("Reset")
+                    Text("Chats")
                         .font(.system(size: 10, weight: .medium))
                 }
                 .foregroundStyle(.white.opacity(0.65))
