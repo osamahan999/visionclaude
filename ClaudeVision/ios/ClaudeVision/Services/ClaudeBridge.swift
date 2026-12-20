@@ -312,6 +312,11 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
         try await conversationCall("/conversations/select", body: ["id": id])
     }
 
+    /// Hand a conversation to Remote Control (on) or take it back for the glasses (off).
+    func setRemote(id: String, on: Bool) async throws -> ConversationListResponse {
+        try await conversationCall("/conversations/remote", body: ["id": id, "on": on ? "true" : "false"])
+    }
+
     func deleteConversation(id: String) async throws -> ConversationListResponse {
         try await conversationCall("/conversations/delete", body: ["id": id])
     }

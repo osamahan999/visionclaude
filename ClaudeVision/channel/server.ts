@@ -16,7 +16,7 @@ import type { ServerWebSocket, Subprocess } from 'bun'
 
 // ── Config ──────────────────────────────────────────────────────────────────
 const PORT = Number(process.env.VISIONCLAUDE_PORT ?? 18790)
-const STATE_DIR = process.env.VISIONCLAUDE_STATE ?? join(homedir(), '.claude', 'channels', 'visionclaude')
+const STATE_DIR = process.env.VISIONCLAUDE_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'visionclaude')
 const INBOX_DIR = join(STATE_DIR, 'inbox')
 const OUTBOX_DIR = join(STATE_DIR, 'outbox')
 const WORK_DIR = join(STATE_DIR, 'workspace')
@@ -26,12 +26,13 @@ const CLAUDE_BIN = process.env.VISIONCLAUDE_CLAUDE ?? 'claude'
 const MODEL = process.env.VISIONCLAUDE_MODEL ?? ''
 const TTS_URL = process.env.VISIONCLAUDE_TTS_URL ?? 'http://127.0.0.1:18791/tts'
 const PERMISSION_MODE = process.env.VISIONCLAUDE_PERMISSION_MODE ?? 'auto'
-const SESSION_DIR = process.env.VISIONCLAUDE_CWD ?? homedir()
+const SESSION_DIR = process.env.VISIONCLAUDE_CWD ?? join(homedir(), 'visionclaude-session')
+const REMOTE_SETTING_SOURCES = process.env.VISIONCLAUDE_REMOTE_SETTING_SOURCES ?? ''
 const REPLY_TIMEOUT_MS = 900_000
 const PHOTO_TIMEOUT_MS = 12_000
 const KEPT_MESSAGES = 60
 
-for (const dir of [STATE_DIR, INBOX_DIR, OUTBOX_DIR, WORK_DIR]) mkdirSync(dir, { recursive: true })
+for (const dir of [STATE_DIR, INBOX_DIR, OUTBOX_DIR, WORK_DIR, SESSION_DIR]) mkdirSync(dir, { recursive: true })
 
 const SYSTEM_PROMPT = [
   'You are the voice assistant in the user\'s Meta Ray-Ban glasses.',
@@ -130,7 +131,7 @@ function conversationList() {
     current: store.current,
     conversations: [...store.conversations]
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(c => ({ id: c.id, title: c.title, updatedAt: c.updatedAt, count: c.messages.length })),
+      .map(c => ({ id: c.id, title: c.title, updatedAt: c.updatedAt, count: c.messages.length, remote: isRemote(c.id) })),
   }
 }
 
@@ -203,6 +204,51 @@ function requestPhoto(): Promise<string | undefined> {
     })
     broadcast({ type: 'capture', id })
   })
+}
+
+// ── Hand-off to Remote Control ──────────────────────────────────────────────
+// A conversation can be opened as an interactive Claude Code session with Remote
+// Control (in tmux) so it can be used from the Claude app. While it is open there,
+// the glasses do not talk to it: one Claude process per conversation at a time.
+function remoteName(id: string) { return `vc-remote-${id.slice(0, 8)}` }
+
+function isRemote(id: string): boolean {
+  return Bun.spawnSync(['tmux', 'has-session', '-t', `=${remoteName(id)}`], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0
+}
+
+async function handOff(conversation: Conversation): Promise<string | undefined> {
+  if (!conversation.started) return 'Say something in this conversation first.'
+  if (isRemote(conversation.id)) return undefined
+  if (session?.conversationId === conversation.id) {
+    if (session.turn) return 'Wait for the answer first.'
+    const old = session
+    stopSession()
+    await Promise.race([old.proc.exited, new Promise(resolve => setTimeout(resolve, 8000))])
+  }
+  const args = [
+    // Its own scope, so restarting this server never takes the tmux server down with it
+    'systemd-run', '--user', '--scope', '--quiet', '--collect',
+    'tmux', 'new-session', '-d', '-s', remoteName(conversation.id), '-x', '160', '-y', '45', '-c', SESSION_DIR,
+    CLAUDE_BIN, '--resume', conversation.id,
+    '--permission-mode', PERMISSION_MODE,
+    '--remote-control', `Glasses: ${conversation.title.replace(/[^\w .,!?'-]/g, '').slice(0, 40)}`,
+    '--mcp-config', MCP_CONFIG_FILE, '--strict-mcp-config',
+    '--allowedTools', 'mcp__glasses__look',
+    ...(REMOTE_SETTING_SOURCES ? ['--setting-sources', REMOTE_SETTING_SOURCES] : []),
+    ...(MODEL ? ['--model', MODEL] : []),
+  ]
+  const started = Bun.spawnSync(args, { stdout: 'ignore', stderr: 'pipe' })
+  if (started.exitCode !== 0) return `Could not start Remote Control: ${started.stderr.toString().trim()}`
+  log(`handed off to Remote Control (${conversation.id.slice(0, 8)})`)
+  return undefined
+}
+
+async function takeBack(conversation: Conversation) {
+  if (!isRemote(conversation.id)) return
+  Bun.spawnSync(['tmux', 'kill-session', '-t', `=${remoteName(conversation.id)}`], { stdout: 'ignore', stderr: 'ignore' })
+  await new Promise(resolve => setTimeout(resolve, 1500))
+  log(`taken back from Remote Control (${conversation.id.slice(0, 8)})`)
+  if (store.current === conversation.id && clients.size > 0) ensureSession()
 }
 
 // ── Claude Code session for the current conversation ────────────────────────
@@ -278,6 +324,7 @@ function startSession(conversation: Conversation): Session {
     '--mcp-config', MCP_CONFIG_FILE,
     '--strict-mcp-config',
     '--permission-mode', PERMISSION_MODE,
+    '--add-dir', homedir(), // the user asks for work anywhere in their home folder
     '--allowedTools', 'mcp__glasses__look',
     '--append-system-prompt', SYSTEM_PROMPT,
     ...(MODEL ? ['--model', MODEL] : []),
@@ -298,9 +345,10 @@ function stopSession() {
   setTimeout(() => { try { old.proc.kill() } catch {} }, 2000)
 }
 
-function ensureSession(): Session {
+function ensureSession(): Session | undefined {
   const conversation = currentConversation()
   if (session && session.conversationId !== conversation.id) stopSession()
+  if (isRemote(conversation.id)) return undefined
   if (!session) session = startSession(conversation)
   return session
 }
@@ -320,6 +368,13 @@ function selectConversation(id: string): Conversation | undefined {
 function deliver(text: string, mode: string | undefined, imagePath?: string, lastReplyUnheard = false) {
   const conversation = currentConversation()
   const target = ensureSession()
+  if (!target) {
+    const notice = 'This conversation is open in Remote Control. Take it back from the conversation list to talk to it here.'
+    void generateTTS(notice).then(audioUrl => {
+      broadcast({ type: 'reply', id: nextId(), text: notice, audio_url: audioUrl, conversation: conversation.id })
+    })
+    return
+  }
   const spoken = text.trim() || '(no words)'
   const lastUserMessage = target.turn && conversation.messages.findLast(m => m.role === 'user')
   if (lastUserMessage) {
@@ -512,6 +567,19 @@ Bun.serve({
       const conversation = selectConversation(body.id ?? '')
       if (!conversation) return Response.json({ error: 'no such conversation' }, { status: 404 })
       return Response.json({ ...conversationList(), messages: conversation.messages })
+    }
+
+    if (path === '/conversations/remote' && req.method === 'POST') {
+      const body = await req.json() as { id?: string; on?: string | boolean }
+      const conversation = store.conversations.find(c => c.id === body.id)
+      if (!conversation) return Response.json({ error: 'no such conversation' }, { status: 404 })
+      if (body.on === true || body.on === 'true') {
+        const problem = await handOff(conversation)
+        if (problem) return Response.json({ error: problem }, { status: 409 })
+      } else {
+        await takeBack(conversation)
+      }
+      return Response.json(conversationList())
     }
 
     if (path === '/conversations/delete' && req.method === 'POST') {
