@@ -231,6 +231,7 @@ async function handOff(conversation: Conversation): Promise<string | undefined> 
     'tmux', 'new-session', '-d', '-s', remoteName(conversation.id), '-x', '160', '-y', '45', '-c', SESSION_DIR,
     CLAUDE_BIN, '--resume', conversation.id,
     '--permission-mode', PERMISSION_MODE,
+    '--add-dir', homedir(),
     '--remote-control', `Glasses: ${conversation.title.replace(/[^\w .,!?'-]/g, '').slice(0, 40)}`,
     '--mcp-config', MCP_CONFIG_FILE, '--strict-mcp-config',
     '--allowedTools', 'mcp__glasses__look',
@@ -240,7 +241,34 @@ async function handOff(conversation: Conversation): Promise<string | undefined> 
   const started = Bun.spawnSync(args, { stdout: 'ignore', stderr: 'pipe' })
   if (started.exitCode !== 0) return `Could not start Remote Control: ${started.stderr.toString().trim()}`
   log(`handed off to Remote Control (${conversation.id.slice(0, 8)})`)
+  void trustHomeFolder(conversation.id)
   return undefined
+}
+
+// Claude Code asks on every launch whether to trust an added folder. The user approved
+// answering yes for their home folder; any other prompt is left for them.
+async function trustHomeFolder(id: string) {
+  const pane = `=${remoteName(id)}:`
+  const tmux = (...args: string[]) => Bun.spawnSync(['tmux', ...args], { stdout: 'pipe', stderr: 'ignore' }).stdout.toString()
+  let answered = false
+  for (let attempt = 0; attempt < 30; attempt++) {
+    await Bun.sleep(1000) // the prompt ignores keys that come too quickly
+    const lines = tmux('capture-pane', '-p', '-t', pane).split('\n').map(line => line.trim()).filter(Boolean)
+    const heading = lines.indexOf('Adding a new directory:')
+    if (heading < 0) {
+      if (!answered) continue
+      log(isRemote(id) ? 'home folder trusted for Remote Control' : 'Remote Control closed at the trust prompt')
+      return
+    }
+    if (lines[heading + 1] !== homedir()) return
+    if (lines.includes('❯ Yes, add it')) {
+      tmux('send-keys', '-t', pane, 'Enter')
+      answered = true
+    } else if (lines.includes('Yes, add it')) {
+      tmux('send-keys', '-t', pane, 'Down')
+    }
+  }
+  if (answered) log('the trust prompt for the home folder is still open in Remote Control')
 }
 
 async function takeBack(conversation: Conversation) {
