@@ -40,6 +40,8 @@ const SYSTEM_PROMPT = [
   'You cannot see anything unless you call the look tool, which takes one photo from the glasses camera.',
   'Call look only when the user asks you to look at, see, read, identify or check something in front of them. Never call it otherwise; when a question does not need the camera, just answer.',
   'You are running on the user\'s home server and can run commands and read or change files there when asked. Do the work, then say briefly what happened; never read out long output, code or paths unless asked.',
+  'Never leave the user in silence. Before your first tool call (other than look), write one short spoken line such as "Okay, I am looking into that." Write another only when you have real news, never one per step, and do not repeat those lines in your final answer.',
+  'Do quick things yourself. When a job will take more than about half a minute, start it in a background subagent, tell it everything it needs from this conversation, say you are on it and end your turn, so the user can keep talking to you. When it reports back, say what it found in one to three sentences, starting with which job it was.',
   'The user\'s words come from speech recognition and may be slightly garbled; answer the likely meaning.',
 ].join('\n')
 
@@ -97,6 +99,7 @@ type Conversation = {
   updatedAt: string
   started: boolean
   messages: StoredMessage[]
+  unheard?: string[] // answers that came while the phone was away or on another conversation
 }
 type Store = { current: string; conversations: Conversation[] }
 
@@ -148,7 +151,9 @@ function remember(conversation: Conversation, role: StoredMessage['role'], text:
 
 // ── Phone connections ───────────────────────────────────────────────────────
 type WireOut =
-  | { type: 'reply'; id: string; text: string; audio_url?: string; conversation: string }
+  // background: not the answer to the message being worked on. stored: already in the message list, only speak it.
+  | { type: 'reply'; id: string; text: string; audio_url?: string; conversation: string; background?: boolean; stored?: boolean }
+  | { type: 'interim'; id: string; text: string; audio_url?: string; conversation: string } // said while still working
   | { type: 'thinking'; conversation: string } // the message reached Claude
   | { type: 'status'; status: string }
   | { type: 'capture'; id: string }
@@ -186,6 +191,46 @@ async function generateTTS(text: string): Promise<string | undefined> {
   }
 }
 
+// ── Speaking to the phone ───────────────────────────────────────────────────
+// One at a time, so a short answer cannot overtake the line said before it.
+let voiceQueue: Promise<void> = Promise.resolve()
+
+function speak(message: Omit<Extract<WireOut, { type: 'reply' | 'interim' }>, 'id' | 'audio_url'>, onUndelivered?: () => void) {
+  voiceQueue = voiceQueue.then(async () => {
+    const audioUrl = clients.size > 0 ? await generateTTS(message.text) : undefined
+    const left = message.conversation !== store.current
+    if (clients.size === 0 || left) return onUndelivered?.()
+    broadcast({ ...message, id: nextId(), audio_url: audioUrl } as WireOut)
+  }).catch(e => log(`could not send a reply: ${e}`))
+}
+
+/** Speak an answer, or keep it until the phone is back on its conversation. */
+function speakAnswer(conversation: Conversation, text: string, background: boolean) {
+  speak({ type: 'reply', text, conversation: conversation.id, background }, () => {
+    if (!store.conversations.includes(conversation)) return
+    conversation.unheard = [...(conversation.unheard ?? []), text]
+    saveStore()
+    log(`kept for later (${conversation.id.slice(0, 8)})`)
+    if (conversation.id === store.current) {
+      speakUnheard() // the phone may have come back in the meantime
+    } else {
+      speak({ type: 'reply', text: `There is an answer for you in the conversation "${conversation.title}".`, conversation: store.current, background: true, stored: true })
+    }
+  })
+}
+
+function speakUnheard() {
+  const conversation = currentConversation()
+  if (!conversation.unheard?.length || clients.size === 0) return
+  const texts = conversation.unheard
+  conversation.unheard = undefined
+  saveStore()
+  speak({ type: 'reply', text: texts.join(' '), conversation: conversation.id, background: true, stored: true }, () => {
+    conversation.unheard = [...texts, ...(conversation.unheard ?? [])]
+    saveStore()
+  })
+}
+
 // ── Photos on request ───────────────────────────────────────────────────────
 const pendingPhotos = new Map<string, (path: string | undefined) => void>()
 
@@ -219,10 +264,10 @@ function isRemote(id: string): boolean {
 async function handOff(conversation: Conversation): Promise<string | undefined> {
   if (!conversation.started) return 'Say something in this conversation first.'
   if (isRemote(conversation.id)) return undefined
-  if (session?.conversationId === conversation.id) {
-    if (session.turn) return 'Wait for the answer first.'
-    const old = session
-    stopSession()
+  const old = sessions.get(conversation.id)
+  if (old) {
+    if (isBusy(old)) return 'Wait for the answer first.'
+    stopSession(old)
     await Promise.race([old.proc.exited, new Promise(resolve => setTimeout(resolve, 8000))])
   }
   const args = [
@@ -286,12 +331,42 @@ type Turn = {
   conversationId: string
   timer: ReturnType<typeof setTimeout>
   unread: Set<string> // ids of messages Claude has not picked up yet
+  read: boolean // Claude has picked up at least one
   answers: string[]
 }
-type Session = { conversationId: string; proc: Subprocess<'pipe', 'pipe', 'inherit'>; turn?: Turn; lastMode: string }
+type Session = {
+  conversationId: string
+  proc: Subprocess<'pipe', 'pipe', 'inherit'>
+  turn?: Turn
+  lastMode: string
+  line: string // text written since the last tool call
+  backgroundJobs: number
+  settling?: ReturnType<typeof setTimeout> // jobs are done, but Claude has yet to report on them
+  stopped: boolean
+}
 
-let session: Session | undefined
+// The current conversation's session, plus any other that still has work to finish
+const sessions = new Map<string, Session>()
 let modelName = MODEL
+const SETTLE_MS = 60_000
+
+function isBusy(target: Session) {
+  return !!target.turn || target.backgroundJobs > 0 || target.settling !== undefined
+}
+
+function settle(target: Session) {
+  clearTimeout(target.settling)
+  target.settling = setTimeout(() => {
+    target.settling = undefined
+    stopIdleSessions()
+  }, SETTLE_MS)
+}
+
+function stopIdleSessions() {
+  for (const target of [...sessions.values()]) {
+    if (target.conversationId !== store.current && !isBusy(target)) stopSession(target)
+  }
+}
 
 function finishTurn(target: Session, text: string, failed: boolean) {
   const turn = target.turn
@@ -299,14 +374,71 @@ function finishTurn(target: Session, text: string, failed: boolean) {
   target.turn = undefined
   clearTimeout(turn.timer)
   const conversation = store.conversations.find(c => c.id === turn.conversationId)
-  if (conversation && !failed) {
+  if (!conversation) return
+  if (!failed) {
     conversation.started = true
     remember(conversation, 'assistant', text)
   }
   log(`→ ${text.slice(0, 80)}`)
-  void generateTTS(text).then(audioUrl => {
-    broadcast({ type: 'reply', id: nextId(), text, audio_url: audioUrl, conversation: turn.conversationId })
-  })
+  speakAnswer(conversation, text, false)
+}
+
+/** Claude reported on a background job: there is no message waiting for this answer. */
+function finishBackground(target: Session, text: string) {
+  const conversation = store.conversations.find(c => c.id === target.conversationId)
+  if (!conversation) return
+  remember(conversation, 'assistant', text)
+  log(`→ (background) ${text.slice(0, 80)}`)
+  speakAnswer(conversation, text, true)
+}
+
+/** A tool call follows the line Claude just wrote, so it is not the answer: say it now. */
+function sayInterimLine(target: Session) {
+  const line = target.line.trim()
+  target.line = ''
+  const conversation = store.conversations.find(c => c.id === target.conversationId)
+  if (!line || !target.turn?.read || !conversation) return
+  remember(conversation, 'assistant', line)
+  log(`… ${line.slice(0, 80)}`)
+  speak({ type: 'interim', text: line, conversation: conversation.id })
+}
+
+function handleEvent(target: Session, event: any) {
+  if (event.type === 'system' && event.subtype === 'init' && event.model) modelName = event.model
+  if (event.type === 'system' && event.subtype === 'background_tasks_changed' && Array.isArray(event.tasks)) {
+    if (target.backgroundJobs > 0 && event.tasks.length === 0) settle(target)
+    target.backgroundJobs = event.tasks.length
+  }
+  if (event.type === 'user' && event.isReplay && target.turn?.unread.delete(event.uuid)) target.turn.read = true
+  if (event.type === 'assistant' && !event.parent_tool_use_id) {
+    if (target.settling) settle(target)
+    for (const block of event.message?.content ?? []) {
+      if (block.type === 'text') target.line += block.text
+      if (block.type === 'tool_use') sayInterimLine(target)
+    }
+  }
+  if (event.type !== 'result') return
+
+  target.line = ''
+  const failed = !!event.is_error
+  const answer = !failed && typeof event.result === 'string' ? event.result.trim() : ''
+  if (failed) log(`claude error: ${String(event.result ?? event.subtype).slice(0, 200)}`)
+  // Claude Code also sends an empty result after it wakes up for a background job
+  if (!failed && !answer && !event.num_turns) return
+  clearTimeout(target.settling)
+  target.settling = undefined
+  const turn = target.turn
+  if (!turn || (!turn.read && !failed)) {
+    if (answer) finishBackground(target, answer)
+  } else {
+    if (answer) turn.answers.push(answer)
+    if (turn.unread.size === 0 || failed && !turn.read) {
+      const all = turn.answers.join(' ')
+      const fallback = failed ? 'Sorry, something went wrong on my side. Try again.' : 'Sorry, I could not answer that.'
+      finishTurn(target, all || fallback, failed && !all)
+    }
+  }
+  stopIdleSessions()
 }
 
 async function readSession(target: Session) {
@@ -321,25 +453,20 @@ async function readSession(target: Session) {
       if (!line) continue
       let event: any
       try { event = JSON.parse(line) } catch { continue }
-      if (event.type === 'system' && event.subtype === 'init' && event.model) modelName = event.model
-      if (event.type === 'user' && event.isReplay) target.turn?.unread.delete(event.uuid)
-      if (event.type === 'result' && target.turn) {
-        const turn = target.turn
-        const failed = !!event.is_error
-        if (!failed && typeof event.result === 'string' && event.result.trim()) turn.answers.push(event.result.trim())
-        if (turn.unread.size === 0) {
-          const answer = turn.answers.join(' ')
-          const fallback = failed ? 'Sorry, something went wrong on my side. Try again.' : 'Sorry, I could not answer that.'
-          finishTurn(target, answer || fallback, failed && !answer)
-        }
-        if (failed) log(`claude error: ${String(event.result ?? event.subtype).slice(0, 200)}`)
-      }
+      handleEvent(target, event)
     }
   }
   await target.proc.exited
   log(`claude session ended (${target.conversationId.slice(0, 8)})`)
-  if (session === target) session = undefined
-  finishTurn(target, 'Sorry, I lost the connection to Claude. Try again.', true)
+  if (sessions.get(target.conversationId) === target) sessions.delete(target.conversationId)
+  clearTimeout(target.settling)
+  if (target.stopped) {
+    clearTimeout(target.turn?.timer)
+  } else if (target.turn) {
+    finishTurn(target, 'Sorry, I lost the connection to Claude. Try again.', true)
+  } else if (target.backgroundJobs > 0) {
+    finishBackground(target, 'Sorry, the background job was cut off before it finished.')
+  }
 }
 
 function startSession(conversation: Conversation): Session {
@@ -359,26 +486,25 @@ function startSession(conversation: Conversation): Session {
     ...(conversation.started ? ['--resume', conversation.id] : ['--session-id', conversation.id]),
   ]
   const proc = Bun.spawn(args, { cwd: SESSION_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
-  const started: Session = { conversationId: conversation.id, proc, lastMode: '' }
+  const started: Session = { conversationId: conversation.id, proc, lastMode: '', line: '', backgroundJobs: 0, stopped: false }
+  sessions.set(conversation.id, started)
   log(`claude session started (${conversation.id.slice(0, 8)}, ${conversation.started ? 'resumed' : 'new'})`)
   void readSession(started)
   return started
 }
 
-function stopSession() {
-  const old = session
-  session = undefined
-  if (!old) return
+function stopSession(old: Session) {
+  old.stopped = true
+  if (sessions.get(old.conversationId) === old) sessions.delete(old.conversationId)
   try { old.proc.stdin.end() } catch {}
   setTimeout(() => { try { old.proc.kill() } catch {} }, 2000)
 }
 
 function ensureSession(): Session | undefined {
   const conversation = currentConversation()
-  if (session && session.conversationId !== conversation.id) stopSession()
+  stopIdleSessions()
   if (isRemote(conversation.id)) return undefined
-  if (!session) session = startSession(conversation)
-  return session
+  return sessions.get(conversation.id) ?? startSession(conversation)
 }
 
 function selectConversation(id: string): Conversation | undefined {
@@ -390,6 +516,7 @@ function selectConversation(id: string): Conversation | undefined {
     ensureSession()
   }
   broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
+  speakUnheard()
   return conversation
 }
 
@@ -398,9 +525,7 @@ function deliver(text: string, mode: string | undefined, imagePath?: string, las
   const target = ensureSession()
   if (!target) {
     const notice = 'This conversation is open in Remote Control. Take it back from the conversation list to talk to it here.'
-    void generateTTS(notice).then(audioUrl => {
-      broadcast({ type: 'reply', id: nextId(), text: notice, audio_url: audioUrl, conversation: conversation.id })
-    })
+    speak({ type: 'reply', text: notice, conversation: conversation.id })
     return
   }
   const spoken = text.trim() || '(no words)'
@@ -434,7 +559,7 @@ function deliver(text: string, mode: string | undefined, imagePath?: string, las
   const timer = setTimeout(() => {
     if (target.turn?.timer === timer) {
       log('claude did not answer in time; restarting the session')
-      if (session === target) session = undefined
+      if (sessions.get(target.conversationId) === target) sessions.delete(target.conversationId)
       try { target.proc.kill() } catch {}
     }
   }, REPLY_TIMEOUT_MS)
@@ -444,7 +569,7 @@ function deliver(text: string, mode: string | undefined, imagePath?: string, las
     target.turn.timer = timer
     target.turn.unread.add(id)
   } else {
-    target.turn = { conversationId: conversation.id, timer, unread: new Set([id]), answers: [] }
+    target.turn = { conversationId: conversation.id, timer, unread: new Set([id]), read: false, answers: [] }
   }
   target.proc.stdin.write(`${JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content } })}\n`)
   target.proc.stdin.flush()
@@ -614,12 +739,13 @@ Bun.serve({
       const body = await req.json() as { id?: string }
       const index = store.conversations.findIndex(c => c.id === body.id)
       if (index < 0) return Response.json({ error: 'no such conversation' }, { status: 404 })
-      store.conversations.splice(index, 1)
+      const [deleted] = store.conversations.splice(index, 1)
+      const open = sessions.get(deleted.id)
+      if (open) stopSession(open)
       if (store.conversations.length === 0) store.conversations.push(newConversation())
       if (!store.conversations.some(c => c.id === store.current)) {
         const latest = [...store.conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
         store.current = latest.id
-        stopSession()
       }
       saveStore()
       const conversation = currentConversation()
@@ -655,6 +781,7 @@ Bun.serve({
       ws.send(JSON.stringify({ type: 'status', status: 'connected' }))
       ws.send(JSON.stringify({ type: 'conversation', id: conversation.id, title: conversation.title }))
       ensureSession()
+      speakUnheard()
     },
     close: ws => {
       clients.delete(ws)
