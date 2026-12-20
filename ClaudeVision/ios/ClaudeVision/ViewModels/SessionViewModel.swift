@@ -326,11 +326,14 @@ class SessionViewModel: ObservableObject {
     // MARK: - Interrupt
 
     func interruptSpeaking() {
-        speechManager.stopSpeaking()
+        // Set first, so the end of playback does not also restart the mic and lose the first words
+        state = .listening
         print("[Session] Speaking interrupted by user — resuming listening")
+        if speechManager.stopSpeakingAndKeepListening() { return }
         // Brief delay for audio session to settle after stopping playback
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            self?.startListening()
+            guard let self, !self.speechManager.isListening else { return }
+            self.startListening()
         }
     }
 

@@ -215,16 +215,6 @@ class SpeechManager: NSObject, ObservableObject {
         // Reset audio engine to pick up current route (iPhone mic vs Bluetooth)
         audioEngine.reset()
 
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.addsPunctuation = true
-
-        if speechRecognizer?.supportsOnDeviceRecognition == true {
-            request.requiresOnDeviceRecognition = true
-        }
-
-        recognitionRequest = request
-
         let inputNode = audioEngine.inputNode
         // Echo cancellation, so the mic does not hear Claude's own voice
         let wantsEchoCancellation = InterruptionDetector.isEnabled
@@ -253,7 +243,21 @@ class SpeechManager: NSObject, ObservableObject {
 
         audioEngine.prepare()
         try audioEngine.start()
+        startRecognition()
+        isListening = true
+    }
 
+    /// Start recognizing from now on. The mic can already be running; nothing it hears is missed.
+    private func startRecognition() {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.addsPunctuation = true
+
+        if speechRecognizer?.supportsOnDeviceRecognition == true {
+            request.requiresOnDeviceRecognition = true
+        }
+
+        recognitionRequest = request
         recognitionID += 1
         let id = recognitionID
         recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
@@ -275,11 +279,39 @@ class SpeechManager: NSObject, ObservableObject {
                     self.resetSilenceTimer()
                     if result.isFinal { self.handleFinalResult() }
                 }
-                if error != nil { self.closeMic() }
+                // The final result above may already have sent the message and closed the mic
+                if error != nil, self.isListening { self.recognitionFailed() }
             }
         }
+    }
 
-        isListening = true
+    /// Recognition stopped with an error. Send what was already heard instead of dropping it.
+    private func recognitionFailed() {
+        let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if interruptionDetector == nil, !text.isEmpty {
+            finishUtterance(text)
+        } else {
+            closeMic()
+        }
+    }
+
+    /// Stop Claude's voice and listen to the user from this moment, without closing a mic that is
+    /// already open. Returns false if it was not open.
+    func stopSpeakingAndKeepListening() -> Bool {
+        guard interruptionDetector != nil, isListening else {
+            stopSpeaking()
+            return false
+        }
+        // A fresh recognition, so Claude's own words do not end up in the message
+        interruptionDetector = nil
+        let previousRequest = recognitionRequest
+        let previousTask = recognitionTask
+        startRecognition()
+        previousRequest?.endAudio()
+        previousTask?.cancel()
+        transcribedText = ""
+        stopSpeaking()
+        return true
     }
 
     /// Open the mic while Claude says `text`, so talking over it interrupts. Returns whether it is open.
