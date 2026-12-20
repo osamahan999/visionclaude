@@ -506,6 +506,14 @@ class SessionViewModel: ObservableObject {
         }
     }
 
+    func setRemote(_ id: String, on: Bool) async {
+        do {
+            apply(try await bridge.setRemote(id: id, on: on))
+        } catch {
+            errorMessage = on ? "Could not open it in Remote Control" : "Could not take it back"
+        }
+    }
+
     func deleteConversation(_ id: String) async {
         do {
             apply(try await bridge.deleteConversation(id: id))

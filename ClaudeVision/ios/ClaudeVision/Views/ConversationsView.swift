@@ -31,9 +31,9 @@ struct ConversationsView: View {
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(conversation.title)
                                         .lineLimit(2)
-                                    Text("\(conversation.count) messages")
+                                    Text(conversation.remote == true ? "Open in Remote Control" : "\(conversation.count) messages")
                                         .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(conversation.remote == true ? Color.orange : Color.secondary)
                                 }
                                 Spacer()
                                 if conversation.id == viewModel.currentConversationId {
@@ -43,6 +43,29 @@ struct ConversationsView: View {
                             }
                         }
                         .foregroundStyle(.primary)
+                        .swipeActions(edge: .leading) {
+                            Button {
+                                Task { await viewModel.setRemote(conversation.id, on: conversation.remote != true) }
+                            } label: {
+                                if conversation.remote == true {
+                                    Label("Take back", systemImage: "eyeglasses")
+                                } else {
+                                    Label("Remote Control", systemImage: "desktopcomputer")
+                                }
+                            }
+                            .tint(.orange)
+                        }
+                        .contextMenu {
+                            Button {
+                                Task { await viewModel.setRemote(conversation.id, on: conversation.remote != true) }
+                            } label: {
+                                if conversation.remote == true {
+                                    Label("Take back for the glasses", systemImage: "eyeglasses")
+                                } else {
+                                    Label("Open in Remote Control", systemImage: "desktopcomputer")
+                                }
+                            }
+                        }
                         .swipeActions {
                             Button(role: .destructive) {
                                 Task { await viewModel.deleteConversation(conversation.id) }
