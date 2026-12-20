@@ -59,7 +59,7 @@ class SessionViewModel: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
 
     // Conversation mode: while true, the mic reopens by itself whenever nothing else is happening.
-    private var wantsListening = false
+    @Published private(set) var wantsListening = false
     private var listeningWatchdog: Timer?
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
@@ -150,6 +150,9 @@ class SessionViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let photo = await self.capturePhotoForLook()
+                if let photo {
+                    self.transcript.append(TranscriptMessage(role: .photo, text: "", imageData: photo))
+                }
                 await self.bridge.uploadPhoto(captureId: captureId, image: photo)
             }
         }
@@ -452,8 +455,15 @@ class SessionViewModel: ObservableObject {
         currentConversationId = response.current
         currentConversationTitle = response.conversations.first { $0.id == response.current }?.title ?? ""
         if let messages = response.messages {
-            transcript = messages.map {
-                TranscriptMessage(role: $0.role == "user" ? .user : .assistant, text: $0.text)
+            transcript = messages.map { message in
+                switch message.role {
+                case "user":
+                    return TranscriptMessage(role: .user, text: message.text)
+                case "photo":
+                    return TranscriptMessage(role: .photo, text: "", imagePath: message.image)
+                default:
+                    return TranscriptMessage(role: .assistant, text: message.text)
+                }
             }
         }
     }

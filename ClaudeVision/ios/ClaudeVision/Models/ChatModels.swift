@@ -35,6 +35,7 @@ struct ConversationSummary: Identifiable, Decodable, Equatable {
 struct ConversationMessage: Decodable {
     let role: String
     let text: String
+    let image: String?
 }
 
 struct ConversationListResponse: Decodable {
@@ -75,16 +76,21 @@ struct TranscriptMessage: Identifiable {
     let text: String
     let timestamp: Date
     let toolCalls: [ToolCallResult]
+    let imageData: Data?     // a photo taken just now
+    let imagePath: String?   // a photo kept on the server
 
     enum Role {
         case user
         case assistant
+        case photo
     }
 
-    init(role: Role, text: String, toolCalls: [ToolCallResult] = []) {
+    init(role: Role, text: String, toolCalls: [ToolCallResult] = [], imageData: Data? = nil, imagePath: String? = nil) {
         self.role = role
         self.text = text
         self.timestamp = Date()
         self.toolCalls = toolCalls
+        self.imageData = imageData
+        self.imagePath = imagePath
     }
 }

@@ -1,103 +1,143 @@
 import SwiftUI
 
-struct TranscriptView: View {
+/// The conversation: your words in bubbles on the right, Claude's answers as plain text,
+/// and each photo Claude looked at shown where it was taken.
+struct ChatTranscriptView: View {
     let messages: [TranscriptMessage]
+    let isThinking: Bool
+    let loadImage: (String) async -> Data?
+
+    private let bottomAnchor = "bottom"
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 20) {
                     ForEach(messages) { message in
-                        MessageBubble(message: message)
+                        ChatMessageRow(message: message, loadImage: loadImage)
                             .id(message.id)
                     }
-                }
-                .padding(.vertical, 12)
-                .padding(.horizontal, 4)
-            }
-            .onChange(of: messages.count) { _, _ in
-                if let last = messages.last {
-                    withAnimation(.easeOut(duration: 0.3)) {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                    if isThinking {
+                        ThinkingIndicator()
                     }
+                    Color.clear
+                        .frame(height: 1)
+                        .id(bottomAnchor)
                 }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: messages.count) { _, _ in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                }
+            }
+            .onChange(of: isThinking) { _, _ in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    proxy.scrollTo(bottomAnchor, anchor: .bottom)
+                }
+            }
+            .onAppear {
+                proxy.scrollTo(bottomAnchor, anchor: .bottom)
             }
         }
-        .background(.black.opacity(0.3))
-        .cornerRadius(16)
     }
 }
 
-struct MessageBubble: View {
+struct ChatMessageRow: View {
     let message: TranscriptMessage
-
-    private var isUser: Bool { message.role == .user }
+    let loadImage: (String) async -> Data?
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            if isUser { Spacer(minLength: 60) }
-
-            VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-                // Role label
-                Text(isUser ? "You" : "Claude")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(isUser ? .blue : .orange)
-                    .textCase(.uppercase)
-
-                // Message text
+        switch message.role {
+        case .user:
+            HStack {
+                Spacer(minLength: 48)
                 Text(message.text)
-                    .font(.system(size: 14))
-                    .foregroundColor(.white)
-                    .multilineTextAlignment(isUser ? .trailing : .leading)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .font(.system(size: 17))
+                    .foregroundStyle(Theme.text)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(Theme.bubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            }
+        case .assistant:
+            Text(message.text)
+                .font(.system(size: 18, weight: .regular, design: .serif))
+                .lineSpacing(5)
+                .foregroundStyle(Theme.text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+        case .photo:
+            ChatPhoto(message: message, loadImage: loadImage)
+        }
+    }
+}
 
-                // Tool call badges
-                if !message.toolCalls.isEmpty {
-                    HStack(spacing: 4) {
-                        Image(systemName: "wrench.and.screwdriver")
-                            .font(.system(size: 8))
-                            .foregroundColor(.purple)
-                        ForEach(message.toolCalls.prefix(2), id: \.name) { tool in
-                            Text(tool.name)
-                                .font(.system(size: 9))
-                                .foregroundColor(.purple)
-                        }
-                        if message.toolCalls.count > 2 {
-                            Text("+\(message.toolCalls.count - 2)")
-                                .font(.system(size: 9))
-                                .foregroundColor(.gray)
-                        }
+struct ChatPhoto: View {
+    let message: TranscriptMessage
+    let loadImage: (String) async -> Data?
+    @State private var image: UIImage?
+    @State private var isEnlarged = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Group {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    ZStack {
+                        Theme.surface
+                        Image(systemName: "photo")
+                            .font(.system(size: 22))
+                            .foregroundStyle(Theme.secondary)
                     }
                 }
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(isUser ? Color.blue.opacity(0.25) : Color.white.opacity(0.1))
-            .cornerRadius(16, corners: isUser ? [.topLeft, .topRight, .bottomLeft] : [.topLeft, .topRight, .bottomRight])
+            .frame(width: 220, height: 165)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .onTapGesture {
+                if image != nil { isEnlarged = true }
+            }
 
-            if !isUser { Spacer(minLength: 60) }
+            Label("Claude looked", systemImage: "eye")
+                .font(.system(size: 12))
+                .foregroundStyle(Theme.secondary)
         }
-        .padding(.horizontal, 8)
+        .task {
+            guard image == nil else { return }
+            if let data = message.imageData {
+                image = UIImage(data: data)
+            } else if let path = message.imagePath, let data = await loadImage(path) {
+                image = UIImage(data: data)
+            }
+        }
+        .fullScreenCover(isPresented: $isEnlarged) {
+            ZStack {
+                Color.black.ignoresSafeArea()
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFit()
+                }
+            }
+            .onTapGesture { isEnlarged = false }
+        }
     }
 }
 
-// Rounded corner helper
-extension View {
-    func cornerRadius(_ radius: CGFloat, corners: UIRectCorner) -> some View {
-        clipShape(RoundedCornerShape(radius: radius, corners: corners))
-    }
-}
-
-struct RoundedCornerShape: Shape {
-    var radius: CGFloat
-    var corners: UIRectCorner
-
-    func path(in rect: CGRect) -> Path {
-        let path = UIBezierPath(
-            roundedRect: rect,
-            byRoundingCorners: corners,
-            cornerRadii: CGSize(width: radius, height: radius)
-        )
-        return Path(path.cgPath)
+struct ThinkingIndicator: View {
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            let phase = timeline.date.timeIntervalSinceReferenceDate * 3.0
+            Image(systemName: "sparkle")
+                .font(.system(size: 22))
+                .foregroundStyle(Theme.accent)
+                .scaleEffect(1.0 + 0.18 * sin(phase))
+                .rotationEffect(.degrees(12.0 * sin(phase * 0.5)))
+        }
+        .frame(width: 30, height: 30, alignment: .leading)
     }
 }

@@ -261,6 +261,18 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
         }
     }
 
+    /// Fetch a file from the server (a photo kept with a conversation).
+    func fetchData(path: String) async -> Data? {
+        guard let url = URL(string: "http://\(config.gatewayHost):\(config.gatewayPort)\(path)") else { return nil }
+        var request = URLRequest(url: url)
+        if !config.channelToken.isEmpty {
+            request.setValue("Bearer \(config.channelToken)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return data
+    }
+
     // MARK: - Conversations
 
     private func conversationCall(_ path: String, body: [String: String]? = nil) async throws -> ConversationListResponse {

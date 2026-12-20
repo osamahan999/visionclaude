@@ -11,7 +11,7 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'fs'
 import { homedir, networkInterfaces } from 'os'
-import { join, extname } from 'path'
+import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -85,7 +85,7 @@ writeFileSync(
 )
 
 // ── Conversations ───────────────────────────────────────────────────────────
-type StoredMessage = { role: 'user' | 'assistant'; text: string; ts: string }
+type StoredMessage = { role: 'user' | 'assistant' | 'photo'; text: string; ts: string; image?: string }
 type Conversation = {
   id: string
   title: string
@@ -131,9 +131,9 @@ function conversationList() {
   }
 }
 
-function remember(conversation: Conversation, role: 'user' | 'assistant', text: string) {
+function remember(conversation: Conversation, role: StoredMessage['role'], text: string, imagePath?: string) {
   const now = new Date().toISOString()
-  conversation.messages.push({ role, text, ts: now })
+  conversation.messages.push({ role, text, ts: now, ...(imagePath ? { image: `/photos/${basename(imagePath)}` } : {}) })
   if (conversation.messages.length > KEPT_MESSAGES) conversation.messages.splice(0, conversation.messages.length - KEPT_MESSAGES)
   conversation.updatedAt = now
   if (role === 'user' && conversation.title === 'New conversation') {
@@ -305,6 +305,7 @@ function deliver(text: string, mode: string | undefined, imagePath?: string) {
   const target = ensureSession()
   const spoken = text.trim() || '(no words)'
   remember(conversation, 'user', spoken)
+  if (imagePath) remember(conversation, 'photo', '', imagePath)
   broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
 
   const content: unknown[] = []
@@ -440,8 +441,19 @@ Bun.serve({
       }
       const saved = saveImage(bytes, 'look')
       log(`photo received (${(bytes.length / 1024).toFixed(0)}KB)`)
+      remember(currentConversation(), 'photo', '', saved)
       resolve(saved)
       return new Response(null, { status: 204 })
+    }
+
+    if (path.startsWith('/photos/') && req.method === 'GET') {
+      const f = path.slice(8)
+      if (f.includes('..') || f.includes('/')) return new Response('bad', { status: 400 })
+      try {
+        return new Response(readFileSync(join(INBOX_DIR, f)), { headers: { 'content-type': 'image/jpeg' } })
+      } catch {
+        return new Response('404', { status: 404 })
+      }
     }
 
     if (path === '/conversations' && req.method === 'GET') {
