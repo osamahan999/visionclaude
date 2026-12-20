@@ -453,6 +453,8 @@ struct SettingsView: View {
 
     @AppStorage(InterruptionDetector.settingKey) private var interruptByTalking = true
 
+    @AppStorage(TriggerPhrase.settingKey) private var needsTriggerPhrase = false
+
     private var voiceSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
@@ -475,6 +477,12 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 14) {
+                settingIcon("ear.fill", color: .green)
+                Toggle("Wait for \"\(TriggerPhrase.spoken)\"", isOn: $needsTriggerPhrase)
+                    .tint(accentColor)
+            }
+
+            HStack(spacing: 14) {
                 settingIcon("speaker.wave.3.fill", color: .green)
                 Text("TTS Provider")
                 Spacer()
@@ -490,7 +498,7 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.")
+            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.")
         }
     }
 

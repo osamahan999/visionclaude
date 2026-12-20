@@ -141,7 +141,7 @@ struct VoiceModeView: View {
         switch viewModel.state {
         case .speaking: return 7.0
         case .thinking: return 4.0
-        case .listening: return 1.6
+        case .listening: return viewModel.isWaitingForPhrase ? 0.8 : 1.6
         case .idle, .disconnected: return 0.8
         }
     }
@@ -150,7 +150,7 @@ struct VoiceModeView: View {
         switch viewModel.state {
         case .speaking: return 0.09
         case .thinking: return 0.04
-        case .listening: return 0.05
+        case .listening: return viewModel.isWaitingForPhrase ? 0.015 : 0.05
         case .idle, .disconnected: return 0.015
         }
     }
@@ -164,7 +164,9 @@ struct VoiceModeView: View {
     private var statusText: String {
         guard viewModel.isConnected else { return "Not connected" }
         switch viewModel.state {
-        case .listening: return "Listening"
+        case .listening:
+            if viewModel.isWaitingForPhrase { return "Say \"\(TriggerPhrase.spoken)\"" }
+            return viewModel.isExpectingMessage && !isShowingLiveSpeech ? "Go ahead" : "Listening"
         case .thinking: return isShowingLiveSpeech ? "Adding to your message" : "Thinking"
         case .speaking: return "Speaking"
         case .idle: return viewModel.wantsListening ? "Ready" : "Mic off"
@@ -179,6 +181,9 @@ struct VoiceModeView: View {
             return last.text
         }
         if viewModel.state == .speaking { return "" }
+        if viewModel.isWaitingForPhrase {
+            return viewModel.state == .thinking ? "Say \"\(TriggerPhrase.spoken)\" to add something." : "Nothing is sent until you do."
+        }
         return viewModel.state == .listening ? "Say \"look at this\" when you want me to see." : ""
     }
 

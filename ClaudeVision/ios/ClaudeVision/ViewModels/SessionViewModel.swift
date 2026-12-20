@@ -62,6 +62,12 @@ class SessionViewModel: ObservableObject {
     /// The last reply came while the user was talking, so it was shown but not spoken.
     private var lastReplyUnheard = false
     private var cancellables = Set<AnyCancellable>()
+    /// Lines waiting for their turn: one is spoken at a time, and never over the user.
+    private var speechQueue: [ClaudeReply] = []
+    /// The trigger phrase is on and has not been heard yet.
+    @Published private(set) var isWaitingForPhrase = false
+    /// The trigger phrase was heard and the message can follow.
+    @Published private(set) var isExpectingMessage = false
 
     // Conversation mode: while true, the mic reopens by itself whenever nothing else is happening.
     @Published private(set) var wantsListening = false
@@ -111,35 +117,8 @@ class SessionViewModel: ObservableObject {
 
     private func setupBridgeCallbacks() {
         // When Claude replies via the channel
-        bridge.onReply = { [weak self] text, audioUrl in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-
-                self.transcript.append(TranscriptMessage(role: .assistant, text: text))
-                self.isProcessing = false
-
-                if self.isUserTalking {
-                    self.lastReplyUnheard = true
-                    self.state = .listening
-                    return
-                }
-
-                if let audioUrl, let url = URL(string: audioUrl) {
-                    // Play TTS audio from channel server
-                    self.state = .speaking
-                    self.speechManager.playRemoteAudio(url: url, text: text) { [weak self] in
-                        Task { @MainActor in
-                            guard let self, self.isConnected, self.state == .speaking else { return }
-                            self.startListening()
-                        }
-                    }
-                } else {
-                    // Fallback to local TTS
-                    self.state = .speaking
-                    self.speechManager.speak(text)
-                    self.observeSpeechCompletion()
-                }
-            }
+        bridge.onReply = { [weak self] reply in
+            Task { @MainActor [weak self] in self?.receive(reply) }
         }
 
         // The server has the message and Claude is on it
@@ -151,7 +130,7 @@ class SessionViewModel: ObservableObject {
         }
         thinkingCue.canTick = { [weak self] in
             guard let self else { return false }
-            return self.isConnected && !self.isUserTalking
+            return self.isConnected && !self.isUserTalking && !self.speechManager.isSpeaking
         }
 
         bridge.onStatus = { [weak self] status in
@@ -194,6 +173,60 @@ class SessionViewModel: ObservableObject {
                 self?.state = .disconnected
             }
         }
+    }
+
+    // MARK: - Speaking replies
+
+    private func receive(_ reply: ClaudeReply) {
+        if !reply.isStored {
+            transcript.append(TranscriptMessage(role: .assistant, text: reply.text))
+        }
+        if reply.kind == .answer {
+            isProcessing = false
+            if isUserTalking {
+                lastReplyUnheard = true
+                speechQueue.removeAll { $0.kind == .interim }
+                state = .listening
+                return
+            }
+        }
+        // An interim line is only worth saying now; the result of a job waits for a quiet moment
+        if reply.kind == .interim && isUserTalking { return }
+        speechQueue.append(reply)
+        speakNext()
+    }
+
+    private func speakNext() {
+        guard isConnected, !speechQueue.isEmpty, !speechManager.isSpeaking, !isUserTalking else { return }
+        let reply = speechQueue.removeFirst()
+        state = .speaking
+        if let audioURL = reply.audioURL, let url = URL(string: audioURL) {
+            speechManager.playRemoteAudio(url: url, text: reply.text) { [weak self] in
+                Task { @MainActor in self?.finishedSpeaking(reply) }
+            }
+        } else {
+            speechManager.speak(reply.text)
+            observeSpeechCompletion { [weak self] in self?.finishedSpeaking(reply) }
+        }
+    }
+
+    private func finishedSpeaking(_ reply: ClaudeReply?) {
+        guard isConnected, state == .speaking else { return }
+        if !speechQueue.isEmpty {
+            speakNext()
+            if speechManager.isSpeaking { return }
+        }
+        guard wantsListening else {
+            state = isProcessing ? .thinking : .idle
+            return
+        }
+        if reply?.kind != .interim { speechManager.openForMessage(seconds: SpeechManager.answerTime) }
+        startListening()
+    }
+
+    /// The user wants to talk: what Claude was about to say about the current work is out of date.
+    private func dropInterimLines() {
+        speechQueue.removeAll { $0.kind == .interim }
     }
 
     // MARK: - QR/Barcode Detection
@@ -267,6 +300,7 @@ class SessionViewModel: ObservableObject {
     func disconnect() {
         wantsListening = false
         isProcessing = false
+        speechQueue.removeAll()
         speechManager.stopListening()
         speechManager.stopSpeaking()
         cameraManager.stop()
@@ -328,6 +362,8 @@ class SessionViewModel: ObservableObject {
     func interruptSpeaking() {
         // Set first, so the end of playback does not also restart the mic and lose the first words
         state = .listening
+        dropInterimLines()
+        speechManager.openForMessage(seconds: SpeechManager.answerTime)
         print("[Session] Speaking interrupted by user — resuming listening")
         if speechManager.stopSpeakingAndKeepListening() { return }
         // Brief delay for audio session to settle after stopping playback
@@ -354,6 +390,8 @@ class SessionViewModel: ObservableObject {
     /// or the input was not ready yet. Runs once a second and fails quietly until it works.
     private func keepListening() {
         if wantsListening { speechManager.keepListeningForInterruption() }
+        speechManager.maintainListening()
+        speakNext()
         // In channel mode the mic is open while Claude thinks, so more can be added to the message
         guard wantsListening, isConnected, !isProcessing || bridge.mode == .channel,
               !speechManager.isListening, !speechManager.isSpeaking else { return }
@@ -369,7 +407,7 @@ class SessionViewModel: ObservableObject {
     }
 
     private var isUserTalking: Bool {
-        speechManager.isListening && !currentTranscription.isEmpty
+        speechManager.isListening && (!currentTranscription.isEmpty || speechManager.isExpectingMessage)
     }
 
     func startListening() {
@@ -389,6 +427,13 @@ class SessionViewModel: ObservableObject {
         speechManager.$transcribedText
             .receive(on: RunLoop.main)
             .assign(to: &$currentTranscription)
+        speechManager.$isWaitingForPhrase
+            .receive(on: RunLoop.main)
+            .assign(to: &$isWaitingForPhrase)
+        speechManager.$isExpectingMessage
+            .receive(on: RunLoop.main)
+            .assign(to: &$isExpectingMessage)
+        speechManager.onPhraseAlone = { [weak self] in self?.thinkingCue.goAhead() }
 
         speechManager.onSpeechPause = { [weak self] text in
             Task { @MainActor in
@@ -400,6 +445,7 @@ class SessionViewModel: ObservableObject {
         speechManager.onInterrupted = { [weak self] in
             // The mic is already open and has the first words, so do not restart it
             self?.state = .listening
+            self?.dropInterimLines()
         }
 
         speechManager.setPauseThreshold(config.speechPauseThreshold)
@@ -457,7 +503,7 @@ class SessionViewModel: ObservableObject {
                 ))
                 state = .speaking
                 speechManager.speak(response.text)
-                observeSpeechCompletion()
+                observeSpeechCompletion { [weak self] in self?.finishedSpeaking(nil) }
             } catch {
                 errorMessage = error.localizedDescription
                 state = .idle
@@ -466,16 +512,13 @@ class SessionViewModel: ObservableObject {
         }
     }
 
-    private func observeSpeechCompletion() {
+    private func observeSpeechCompletion(_ completion: @escaping () -> Void) {
         speechManager.$isSpeaking
             .dropFirst()
             .filter { !$0 }
             .first()
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in
-                guard let self, self.isConnected, self.state == .speaking else { return }
-                self.startListening()
-            }
+            .sink { _ in completion() }
             .store(in: &cancellables)
     }
 
@@ -518,6 +561,7 @@ class SessionViewModel: ObservableObject {
     }
 
     private func leaveCurrentExchange() {
+        speechQueue.removeAll()
         speechManager.stopSpeaking()
         isProcessing = false
         errorMessage = nil
@@ -564,6 +608,7 @@ class SessionViewModel: ObservableObject {
     }
 
     func deleteConversation(_ id: String) async {
+        if id == currentConversationId { leaveCurrentExchange() }
         do {
             apply(try await bridge.deleteConversation(id: id))
         } catch {

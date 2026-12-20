@@ -5,6 +5,7 @@ import AVFoundation
 @MainActor
 final class ThinkingCue {
     private static let receivedSound = tone([(660, 0.09), (880, 0.16)], volume: 0.35)
+    private static let goAheadSound = tone([(880, 0.12)], volume: 0.35)
     private static let workingSound = tone([(520, 0.07)], volume: 0.14)
     private static let tickInterval: TimeInterval = 3.0
 
@@ -22,6 +23,11 @@ final class ThinkingCue {
                 self.play(Self.workingSound)
             }
         }
+    }
+
+    /// The trigger phrase was heard; the message can follow.
+    func goAhead() {
+        play(Self.goAheadSound)
     }
 
     func stop() {

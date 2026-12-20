@@ -145,6 +145,31 @@ class SpeechManager: NSObject, ObservableObject {
     /// Called just before playback stops because the user started talking.
     var onInterrupted: (() -> Void)?
 
+    // Trigger phrase: what the words being heard are for
+    private enum Capture {
+        case waiting      // ignored until the phrase is heard
+        case message      // all of it is the message
+        case afterPhrase  // the message is what follows the phrase
+        case afterStop    // the message is what follows "stop"
+    }
+    private var capture: Capture = .message {
+        didSet { updatePublishedCapture() }
+    }
+    /// Until then a message needs no phrase: after a spoken reply, or after the phrase on its own.
+    private var openUntil: Date?
+    /// The phrase was said on its own and its message has not started yet.
+    private var phraseAlone = false {
+        didSet { updatePublishedCapture() }
+    }
+    private var recognitionStarted = Date.distantPast
+    private var lastHeard = Date.distantPast
+    private var lastHeardText = ""
+    @Published private(set) var isWaitingForPhrase = false
+    /// The phrase was heard, so the next words are a message even if there are none yet.
+    @Published private(set) var isExpectingMessage = false
+    /// The phrase was said on its own: time for a "go ahead" sound.
+    var onPhraseAlone: (() -> Void)?
+
     // TTS — ElevenLabs (direct REST, no package)
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel default
@@ -209,6 +234,37 @@ class SpeechManager: NSObject, ObservableObject {
         try? AudioSessionManager.shared.configureForVoiceChat()
         try openMic()
         transcribedText = ""
+        chooseCapture()
+    }
+
+    /// Let the user talk without the trigger phrase for a few seconds.
+    func openForMessage(seconds: TimeInterval) {
+        openUntil = Date().addingTimeInterval(seconds)
+    }
+
+    private func chooseCapture() {
+        if let openUntil, openUntil <= Date() { self.openUntil = nil }
+        let next: Capture = !TriggerPhrase.isEnabled || openUntil != nil ? .message : .waiting
+        if openUntil == nil { phraseAlone = false }
+        if capture != next { capture = next }
+    }
+
+    private func updatePublishedCapture() {
+        let waiting = capture == .waiting
+        let expecting = capture == .afterPhrase || phraseAlone
+        if isWaitingForPhrase != waiting { isWaitingForPhrase = waiting }
+        if isExpectingMessage != expecting { isExpectingMessage = expecting }
+    }
+
+    /// Called once a second: closes the time to answer without the phrase, and keeps long waits
+    /// fresh, because recognition stops by itself when it runs for too long.
+    func maintainListening() {
+        guard isListening, interruptionDetector == nil, transcribedText.isEmpty else { return }
+        if capture == .waiting || capture == .message { chooseCapture() }
+        if capture == .waiting, Date().timeIntervalSince(recognitionStarted) > 45,
+           Date().timeIntervalSince(lastHeard) > 3 {
+            restartRecognition()
+        }
     }
 
     private func openMic() throws {
@@ -258,6 +314,7 @@ class SpeechManager: NSObject, ObservableObject {
         }
 
         recognitionRequest = request
+        recognitionStarted = Date()
         recognitionID += 1
         let id = recognitionID
         recognitionTask = speechRecognizer?.recognitionTask(with: request) { [weak self] result, error in
@@ -265,23 +322,73 @@ class SpeechManager: NSObject, ObservableObject {
                 // A cancelled task can still report back after the next one has started
                 guard let self, self.recognitionID == id, self.isListening else { return }
                 if let result {
-                    if let detector = self.interruptionDetector {
-                        guard detector.isInterruption(result.bestTranscription.formattedString) else {
-                            if result.isFinal || error != nil { self.closeMic() }
-                            return
-                        }
-                        self.interruptionDetector = nil
-                        self.wasInterrupted = true
-                        self.onInterrupted?()
-                        self.stopSpeaking()
-                    }
-                    self.transcribedText = result.bestTranscription.formattedString
-                    self.resetSilenceTimer()
-                    if result.isFinal { self.handleFinalResult() }
+                    self.heard(result.bestTranscription.formattedString, isFinal: result.isFinal)
                 }
                 // The final result above may already have sent the message and closed the mic
-                if error != nil, self.isListening { self.recognitionFailed() }
+                if error != nil, self.recognitionID == id, self.isListening { self.recognitionFailed() }
             }
+        }
+    }
+
+    /// Swap in a new recognition while the mic keeps running.
+    private func restartRecognition() {
+        let previousRequest = recognitionRequest
+        let previousTask = recognitionTask
+        startRecognition()
+        previousRequest?.endAudio()
+        previousTask?.cancel()
+    }
+
+    private func heard(_ text: String, isFinal: Bool) {
+        lastHeard = Date()
+        let previousText = lastHeardText
+        lastHeardText = text
+        if let detector = interruptionDetector {
+            let needsPhrase = TriggerPhrase.isEnabled
+            guard detector.isInterruption(text, needsPhrase: needsPhrase) else {
+                if isFinal { closeMic() }
+                return
+            }
+            interruptionDetector = nil
+            wasInterrupted = true
+            if needsPhrase {
+                capture = TriggerPhrase.message(in: text) != nil ? .afterPhrase : .afterStop
+            } else {
+                capture = .message
+            }
+            onInterrupted?()
+            stopSpeaking()
+        }
+        if capture == .waiting {
+            guard TriggerPhrase.message(in: text) != nil else {
+                if isFinal { restartRecognition() }
+                return
+            }
+            capture = .afterPhrase
+        } else if capture == .afterPhrase, TriggerPhrase.message(in: text) == nil,
+                  SpokenWord.all(in: text).first?.text == SpokenWord.all(in: previousText).first?.text {
+            // The same words, now recognized as something else: it was not the phrase after all
+            silenceTimer?.invalidate()
+            silenceTimer = nil
+            transcribedText = ""
+            capture = .waiting
+            if isFinal { restartRecognition() }
+            return
+        }
+        transcribedText = message(in: text)
+        if isFinal {
+            handleFinalResult()
+        } else {
+            resetSilenceTimer()
+        }
+    }
+
+    private func message(in text: String) -> String {
+        switch capture {
+        case .waiting: return ""
+        case .message: return TriggerPhrase.isEnabled ? TriggerPhrase.withoutLeadingPhrase(text) : text
+        case .afterPhrase: return TriggerPhrase.message(in: text) ?? text
+        case .afterStop: return InterruptionDetector.messageAfterStop(in: text)
         }
     }
 
@@ -290,6 +397,9 @@ class SpeechManager: NSObject, ObservableObject {
         let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
         if interruptionDetector == nil, !text.isEmpty {
             finishUtterance(text)
+        } else if interruptionDetector == nil, TriggerPhrase.isEnabled,
+                  Date().timeIntervalSince(recognitionStarted) > 2 {
+            restartRecognition() // long silences end recognition; do not miss the phrase meanwhile
         } else {
             closeMic()
         }
@@ -304,12 +414,9 @@ class SpeechManager: NSObject, ObservableObject {
         }
         // A fresh recognition, so Claude's own words do not end up in the message
         interruptionDetector = nil
-        let previousRequest = recognitionRequest
-        let previousTask = recognitionTask
-        startRecognition()
-        previousRequest?.endAudio()
-        previousTask?.cancel()
+        restartRecognition()
         transcribedText = ""
+        chooseCapture()
         stopSpeaking()
         return true
     }
@@ -317,6 +424,7 @@ class SpeechManager: NSObject, ObservableObject {
     /// Open the mic while Claude says `text`, so talking over it interrupts. Returns whether it is open.
     private func listenForInterruption(of text: String) -> Bool {
         stopListening()
+        chooseCapture() // the last message is done
         guard InterruptionDetector.isEnabled, canInterrupt() else { return false }
         try? AudioSessionManager.shared.configureForVoiceChat()
         interruptionDetector = InterruptionDetector(spokenText: text)
@@ -344,6 +452,7 @@ class SpeechManager: NSObject, ObservableObject {
     func stopListening() {
         interruptionDetector = nil
         wasInterrupted = false
+        phraseAlone = false
         closeMic()
     }
 
@@ -368,24 +477,44 @@ class SpeechManager: NSObject, ObservableObject {
 
     private func handleSpeechPause() {
         let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
+        guard !text.isEmpty || capture == .afterPhrase || capture == .afterStop else { return }
         finishUtterance(text)
     }
 
     private func handleFinalResult() {
-        let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        finishUtterance(text)
+        finishUtterance(transcribedText.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private func finishUtterance(_ text: String) {
-        let onlyStopped = wasInterrupted && InterruptionDetector.isOnlyStopCommand(text)
+        if capture == .afterPhrase, text.isEmpty {
+            waitForMessage()
+            return
+        }
+        let onlyStopped = wasInterrupted && (text.isEmpty || InterruptionDetector.isOnlyStopCommand(text))
         stopListening()
+        openUntil = nil
         if onlyStopped {
             transcribedText = ""
+            openForMessage(seconds: Self.answerTime)
         } else if !text.isEmpty {
             onSpeechPause?(text)
         }
     }
+
+    /// The phrase was said on its own: keep the mic open for the message.
+    private func waitForMessage() {
+        silenceTimer?.invalidate()
+        silenceTimer = nil
+        wasInterrupted = false
+        openForMessage(seconds: Self.answerTime)
+        capture = .message
+        phraseAlone = true
+        restartRecognition()
+        onPhraseAlone?()
+    }
+
+    /// How long a message can start without the trigger phrase.
+    static let answerTime: TimeInterval = 7
 
     // MARK: - TTS
 

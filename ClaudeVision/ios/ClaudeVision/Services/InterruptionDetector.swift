@@ -13,18 +13,23 @@ struct InterruptionDetector {
 
     private let spokenWords: Set<String>
     private let spokenPairs: Set<String>
+    private let spokenPhrase: Bool
 
     init(spokenText: String) {
         let words = Self.words(in: spokenText)
+        spokenPhrase = TriggerPhrase.message(in: spokenText) != nil
         spokenWords = Set(words)
         spokenPairs = Set(zip(words, words.dropFirst()).map { "\($0) \($1)" })
     }
 
-    func isInterruption(_ heardText: String) -> Bool {
+    /// `needsPhrase`: only the trigger phrase or a stop word counts, so other people talking does not.
+    func isInterruption(_ heardText: String, needsPhrase: Bool) -> Bool {
+        if needsPhrase, !spokenPhrase, TriggerPhrase.message(in: heardText) != nil { return true }
         let heard = Array(Self.words(in: heardText).suffix(4))
         if let last = heard.last, Self.stopWords.contains(last), !spokenWords.contains(last) {
             return true
         }
+        if needsPhrase { return false }
         // One odd word can be a misheard echo; two are someone talking.
         let unexplained = heard.indices.filter { index in
             let followsReply = index > 0 && spokenPairs.contains("\(heard[index - 1]) \(heard[index])")
@@ -40,10 +45,17 @@ struct InterruptionDetector {
         return !heard.isEmpty && heard.allSatisfy(stopWords.contains)
     }
 
+    /// What was said after a stop word: "" if nothing.
+    static func messageAfterStop(in text: String) -> String {
+        guard let first = SpokenWord.all(in: text).first(where: { stopWords.contains($0.text) }) else { return text }
+        var rest = SpokenWord.text(of: text, after: first)
+        while let next = SpokenWord.all(in: rest).first, stopWords.contains(next.text) {
+            rest = SpokenWord.text(of: rest, after: next)
+        }
+        return rest
+    }
+
     private static func words(in text: String) -> [String] {
-        text.lowercased()
-            .filter { $0 != "'" && $0 != "’" }
-            .split { !$0.isLetter && !$0.isNumber }
-            .map(String.init)
+        SpokenWord.all(in: text).map(\.text)
     }
 }

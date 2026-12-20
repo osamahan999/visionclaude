@@ -1,6 +1,20 @@
 import Foundation
 import AVFoundation
 
+/// Something Claude says, sent by the server.
+struct ClaudeReply {
+    enum Kind {
+        case answer      // the answer to the message being worked on
+        case interim     // a short line while still working on it
+        case background  // the result of an earlier job
+    }
+    let text: String
+    let audioURL: String?
+    let kind: Kind
+    /// Already in the message list, so it only needs to be spoken.
+    let isStored: Bool
+}
+
 /// Bridges the iOS app to either:
 /// - Channel mode (WebSocket → Claude Code session, uses ALL your MCP tools + skills)
 /// - Gateway mode (REST → standalone gateway server, uses Claude API)
@@ -16,7 +30,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     }
 
     // Callbacks
-    var onReply: ((String, String?) -> Void)?    // (text, audioURL?)
+    var onReply: ((ClaudeReply) -> Void)?
     var onStatus: ((String) -> Void)?
     var onThinking: ((String) -> Void)?
     var onDisconnect: (() -> Void)?
@@ -125,7 +139,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                 }
                 self.onStatus?(status)
 
-            case "reply":
+            case "reply", "interim":
                 let replyText = json["text"] as? String ?? ""
                 if let replyId = json["id"] as? String {
                     if self.seenReplyIds.contains(replyId) { return }
@@ -140,7 +154,10 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                     fullAudioUrl = nil
                 }
                 print("[Bridge] Reply: \(replyText.prefix(80))...")
-                self.onReply?(replyText, fullAudioUrl)
+                let kind: ClaudeReply.Kind = type == "interim" ? .interim
+                    : json["background"] as? Bool == true ? .background : .answer
+                self.onReply?(ClaudeReply(text: replyText, audioURL: fullAudioUrl, kind: kind,
+                                          isStored: json["stored"] as? Bool ?? false))
 
             case "capture":
                 if let captureId = json["id"] as? String {

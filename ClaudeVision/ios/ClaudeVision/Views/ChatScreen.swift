@@ -140,6 +140,7 @@ struct ContentView: View {
     private var statusLine: String {
         guard viewModel.isConnected else { return "Not connected" }
         if viewModel.state == .idle && !viewModel.wantsListening { return "Mic off" }
+        if viewModel.state == .listening && viewModel.isWaitingForPhrase { return "Say \"\(TriggerPhrase.spoken)\"" }
         return viewModel.state.rawValue
     }
 
