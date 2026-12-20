@@ -25,7 +25,9 @@ const MCP_CONFIG_FILE = join(STATE_DIR, 'mcp.json')
 const CLAUDE_BIN = process.env.VISIONCLAUDE_CLAUDE ?? 'claude'
 const MODEL = process.env.VISIONCLAUDE_MODEL ?? ''
 const TTS_URL = process.env.VISIONCLAUDE_TTS_URL ?? 'http://127.0.0.1:18791/tts'
-const REPLY_TIMEOUT_MS = 180_000
+const PERMISSION_MODE = process.env.VISIONCLAUDE_PERMISSION_MODE ?? 'auto'
+const SESSION_DIR = process.env.VISIONCLAUDE_CWD ?? homedir()
+const REPLY_TIMEOUT_MS = 900_000
 const PHOTO_TIMEOUT_MS = 12_000
 const KEPT_MESSAGES = 60
 
@@ -36,6 +38,7 @@ const SYSTEM_PROMPT = [
   'Everything you write is spoken aloud. Answer in one to three short plain sentences unless asked for detail. No markdown, lists, headings or emoji.',
   'You cannot see anything unless you call the look tool, which takes one photo from the glasses camera.',
   'Call look only when the user asks you to look at, see, read, identify or check something in front of them. Never call it otherwise; when a question does not need the camera, just answer.',
+  'You are running on the user\'s home server and can run commands and read or change files there when asked. Do the work, then say briefly what happened; never read out long output, code or paths unless asked.',
   'The user\'s words come from speech recognition and may be slightly garbled; answer the likely meaning.',
 ].join('\n')
 
@@ -260,13 +263,13 @@ function startSession(conversation: Conversation): Session {
     '--verbose',
     '--mcp-config', MCP_CONFIG_FILE,
     '--strict-mcp-config',
-    '--tools', 'WebSearch,WebFetch',
-    '--allowedTools', 'mcp__glasses__look,WebSearch,WebFetch',
+    '--permission-mode', PERMISSION_MODE,
+    '--allowedTools', 'mcp__glasses__look',
     '--append-system-prompt', SYSTEM_PROMPT,
     ...(MODEL ? ['--model', MODEL] : []),
     ...(conversation.started ? ['--resume', conversation.id] : ['--session-id', conversation.id]),
   ]
-  const proc = Bun.spawn(args, { cwd: WORK_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
+  const proc = Bun.spawn(args, { cwd: SESSION_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
   const started: Session = { conversationId: conversation.id, proc, turns: [], lastMode: '' }
   log(`claude session started (${conversation.id.slice(0, 8)}, ${conversation.started ? 'resumed' : 'new'})`)
   void readSession(started)
