@@ -1,4 +1,5 @@
 import SwiftUI
+import AVFoundation
 
 struct SettingsView: View {
     @Binding var config: ClaudeConfig
@@ -490,23 +491,41 @@ struct SettingsView: View {
                     .tint(accentColor)
             }
 
-            HStack(spacing: 14) {
-                settingIcon("speaker.wave.3.fill", color: .green)
-                Text("TTS Provider")
-                Spacer()
-                Text(config.elevenLabsAPIKey.isEmpty ? "Apple (Basic)" : "ElevenLabs")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 4)
-                    .background(.fill.tertiary, in: Capsule())
+            Picker(selection: Binding(
+                get: { config.usesElevenLabs ? "elevenlabs" : "apple" },
+                set: { config.ttsProvider = $0 }
+            )) {
+                Text("Apple").tag("apple")
+                if !config.elevenLabsAPIKey.isEmpty {
+                    Text("ElevenLabs").tag("elevenlabs")
+                }
+            } label: {
+                HStack(spacing: 14) {
+                    settingIcon("speaker.wave.3.fill", color: .green)
+                    Text("TTS Provider")
+                }
+            }
+
+            if !config.usesElevenLabs {
+                NavigationLink {
+                    AppleVoicePickerView(selection: $config.appleVoiceId, accentColor: accentColor)
+                } label: {
+                    HStack(spacing: 14) {
+                        settingIcon("person.wave.2.fill", color: .green)
+                        Text("Apple Voice")
+                        Spacer()
+                        Text(appleVoiceLabel)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
             }
         } header: {
             Label("Voice & Speech", systemImage: "mic.circle")
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.\n\nWhile music plays, \"\(TriggerPhrase.spoken)\" is always needed. The phone's microphone listens then, because using the one in the glasses makes music sound like a phone call.")
+            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.\n\nWhile music plays, \"\(TriggerPhrase.spoken)\" is always needed. The phone's microphone listens then, because using the one in the glasses makes music sound like a phone call.\n\nDownload more Apple voices in iOS Settings > Accessibility > Spoken Content > Voices.")
         }
     }
 
@@ -566,6 +585,13 @@ struct SettingsView: View {
     }
 
     // MARK: - Helpers
+
+    private var appleVoiceLabel: String {
+        if let id = config.appleVoiceId, let voice = AVSpeechSynthesisVoice(identifier: id) {
+            return voice.name
+        }
+        return "Automatic"
+    }
 
     private func settingIcon(_ name: String, color: Color) -> some View {
         ZStack {
@@ -926,5 +952,126 @@ struct RayBanInstructionsView: View {
             .foregroundStyle(accentColor)
         }
         .padding(.leading, 18)
+    }
+}
+
+// MARK: - Apple Voice Picker
+
+struct AppleVoicePickerView: View {
+    @Binding var selection: String?
+    let accentColor: Color
+
+    @State private var previewSynth = AVSpeechSynthesizer()
+
+    private struct VoiceGroup: Identifiable {
+        let id: String
+        let title: String
+        let voices: [AVSpeechSynthesisVoice]
+    }
+
+    /// English (every en-* locale) first, then other languages; inside each, Premium, Enhanced, Default.
+    private var groups: [VoiceGroup] {
+        let all = AVSpeechSynthesisVoice.speechVoices()
+        let english = all.filter { $0.language.hasPrefix("en") }
+        let other = all.filter { !$0.language.hasPrefix("en") }
+        let qualities: [(AVSpeechSynthesisVoiceQuality, String)] = [
+            (.premium, "Premium"), (.enhanced, "Enhanced"), (.default, "Default"),
+        ]
+        var result: [VoiceGroup] = []
+        for (quality, name) in qualities {
+            let voices = english.filter { $0.quality == quality }
+                .sorted { ($0.language, $0.name) < ($1.language, $1.name) }
+            if !voices.isEmpty {
+                result.append(VoiceGroup(id: "en-\(name)", title: "English \u{2013} \(name)", voices: voices))
+            }
+        }
+        let others = other.sorted {
+            ($0.language, $0.quality.rawValue, $0.name) < ($1.language, $1.quality.rawValue, $1.name)
+        }
+        if !others.isEmpty {
+            result.append(VoiceGroup(id: "other", title: "Other Languages", voices: others))
+        }
+        return result
+    }
+
+    var body: some View {
+        List {
+            Section {
+                Button {
+                    selection = nil
+                    preview(SpeechManager.appleVoice(preferred: nil))
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Automatic").foregroundStyle(.primary)
+                            Text("Best Premium or Enhanced English voice")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if selection == nil {
+                            Image(systemName: "checkmark").foregroundStyle(accentColor)
+                        }
+                    }
+                }
+            } footer: {
+                Text("Tap a voice to choose it and hear a sample. Download more voices in iOS Settings > Accessibility > Spoken Content > Voices, then come back here.")
+            }
+
+            ForEach(groups) { group in
+                Section(group.title) {
+                    ForEach(group.voices, id: \.identifier) { voice in
+                        voiceRow(voice)
+                    }
+                }
+            }
+        }
+        .navigationTitle("Apple Voice")
+        .navigationBarTitleDisplayMode(.inline)
+        .onDisappear { previewSynth.stopSpeaking(at: .immediate) }
+    }
+
+    private func voiceRow(_ voice: AVSpeechSynthesisVoice) -> some View {
+        Button {
+            selection = voice.identifier
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            preview(voice)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(voice.name).foregroundStyle(.primary)
+                    Text("\(accentName(voice.language)) \u{00B7} \(qualityName(voice.quality))")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Image(systemName: "play.circle")
+                    .foregroundStyle(.secondary)
+                if selection == voice.identifier {
+                    Image(systemName: "checkmark").foregroundStyle(accentColor)
+                }
+            }
+        }
+    }
+
+    private func preview(_ voice: AVSpeechSynthesisVoice?) {
+        previewSynth.stopSpeaking(at: .immediate)
+        let utterance = AVSpeechUtterance(string: "Hi, I'm \(voice?.name ?? "your assistant"). This is how I'll sound.")
+        utterance.voice = voice
+        utterance.rate = AVSpeechUtteranceDefaultSpeechRate
+        previewSynth.speak(utterance)
+    }
+
+    /// "en-GB" -> "English (United Kingdom)"
+    private func accentName(_ language: String) -> String {
+        Locale.current.localizedString(forIdentifier: language) ?? language
+    }
+
+    private func qualityName(_ quality: AVSpeechSynthesisVoiceQuality) -> String {
+        switch quality {
+        case .premium: return "Premium"
+        case .enhanced: return "Enhanced"
+        default: return "Default"
+        }
     }
 }

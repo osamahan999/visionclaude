@@ -9,6 +9,14 @@ struct ClaudeConfig: Codable {
     var elevenLabsAPIKey: String = ""
     var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel (default)
     var channelToken: String = ""
+    // Optional so settings saved before these existed still decode
+    var ttsProvider: String? = nil   // "apple" or "elevenlabs"; nil means ElevenLabs when a key is set
+    var appleVoiceId: String? = nil  // AVSpeechSynthesisVoice.identifier; nil means best English voice
+
+    /// ElevenLabs only speaks when chosen and a key is set.
+    var usesElevenLabs: Bool {
+        !elevenLabsAPIKey.isEmpty && ttsProvider != "apple"
+    }
 
     var baseURL: URL {
         URL(string: "http://\(gatewayHost):\(gatewayPort)")!

@@ -199,6 +199,7 @@ class SpeechManager: NSObject, ObservableObject {
     // TTS — ElevenLabs (direct REST, no package)
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel default
+    private var appleVoiceId: String?
 
     // Fallback TTS — Apple (if no ElevenLabs key)
     private let appleSynthesizer = AVSpeechSynthesizer()
@@ -226,6 +227,23 @@ class SpeechManager: NSObject, ObservableObject {
             elevenLabsClient = nil
             print("[Speech] No ElevenLabs key — using Apple TTS fallback")
         }
+    }
+
+    func setAppleVoice(_ identifier: String?) {
+        appleVoiceId = identifier
+    }
+
+    /// The chosen Apple voice if it is still installed, else the best Premium, then Enhanced, English voice.
+    static func appleVoice(preferred identifier: String?) -> AVSpeechSynthesisVoice? {
+        if let identifier, let voice = AVSpeechSynthesisVoice(identifier: identifier) {
+            return voice
+        }
+        let english = AVSpeechSynthesisVoice.speechVoices().filter { $0.language.hasPrefix("en") }
+        func best(_ quality: AVSpeechSynthesisVoiceQuality) -> AVSpeechSynthesisVoice? {
+            english.first { $0.quality == quality && $0.language == "en-US" }
+                ?? english.first { $0.quality == quality }
+        }
+        return best(.premium) ?? best(.enhanced) ?? AVSpeechSynthesisVoice(language: "en-US")
     }
 
     func setVoice(_ voiceId: String) {
@@ -701,14 +719,8 @@ class SpeechManager: NSObject, ObservableObject {
 
     private func speakWithApple(_ text: String) {
         let utterance = AVSpeechUtterance(string: text)
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        utterance.voice = Self.appleVoice(preferred: appleVoiceId)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
-
-        let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-US" }
-        if let bestVoice = voices.first(where: { $0.quality == .premium })
-            ?? voices.first(where: { $0.quality == .enhanced }) {
-            utterance.voice = bestVoice
-        }
 
         _ = listenForInterruption(of: text)
         appleSynthesizer.speak(utterance)
