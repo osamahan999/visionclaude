@@ -179,7 +179,7 @@ class SpeechManager: NSObject, ObservableObject {
 
     // Pause detection
     private var silenceTimer: Timer?
-    private var pauseThreshold: TimeInterval = 1.5
+    private var pauseThreshold: TimeInterval = 2.5
     var onSpeechPause: ((String) -> Void)?
     var onSpeechFinished: (() -> Void)?
 
@@ -293,8 +293,13 @@ class SpeechManager: NSObject, ObservableObject {
                          userInfo: [NSLocalizedDescriptionKey: "Audio input not ready — try again"])
         }
 
+        let meter = VoiceLevelMeter()
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { [weak self] buffer, _ in
             self?.recognitionRequest?.append(buffer)
+            // Thinking sounds ("hmm") often give no words, so the voice itself keeps the turn open
+            if meter.hearsVoice(in: buffer) {
+                Task { @MainActor in self?.voiceHeard() }
+            }
         }
 
         audioEngine.prepare()
@@ -383,6 +388,17 @@ class SpeechManager: NSObject, ObservableObject {
         }
     }
 
+    /// Longest the voice alone can keep the mic open without any new words, so a noisy room still sends.
+    private static let voiceOnlyHoldLimit: TimeInterval = 8
+
+    /// Sound that is clearly a voice, while the user is saying their message: not silence yet.
+    private func voiceHeard() {
+        guard isListening, interruptionDetector == nil, silenceTimer != nil else { return }
+        guard !transcribedText.isEmpty || capture == .afterPhrase || capture == .message else { return }
+        guard Date().timeIntervalSince(lastHeard) < Self.voiceOnlyHoldLimit else { return }
+        resetSilenceTimer()
+    }
+
     private func message(in text: String) -> String {
         switch capture {
         case .waiting: return ""
@@ -468,9 +484,23 @@ class SpeechManager: NSObject, ObservableObject {
         isListening = false
     }
 
+    /// Words that rarely end a sentence: the user is probably still thinking.
+    private static let unfinishedEndings: Set<String> = [
+        "a", "an", "the", "my", "our", "your", "their", "to", "of", "for", "from", "with", "and", "or",
+        "but", "because", "so", "if", "when", "how", "what", "which", "whether", "like", "um", "uh", "maybe",
+        "hmm", "hm", "mm", "mmm", "uhh", "umm", "er", "erm",
+    ]
+    private static let unfinishedExtraPause: TimeInterval = 2
+
+    private var pauseBeforeSending: TimeInterval {
+        guard let last = SpokenWord.all(in: transcribedText).last?.text,
+              Self.unfinishedEndings.contains(last) else { return pauseThreshold }
+        return pauseThreshold + Self.unfinishedExtraPause
+    }
+
     private func resetSilenceTimer() {
         silenceTimer?.invalidate()
-        silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseThreshold, repeats: false) { [weak self] _ in
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseBeforeSending, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.handleSpeechPause() }
         }
     }
@@ -620,5 +650,35 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in self.isSpeaking = false }
+    }
+}
+
+// MARK: - Voice Level
+
+/// Tells voice from background noise by loudness. Used only on the audio tap's thread.
+final class VoiceLevelMeter: @unchecked Sendable {
+    private var noiseFloor: Float = 0.005
+    private var lastReport = Date.distantPast
+    private static let voiceRatio: Float = 3
+    private static let minimumVoiceLevel: Float = 0.01
+    private static let reportInterval: TimeInterval = 0.2
+
+    /// True at most every 0.2 s while the buffer is clearly louder than the background.
+    func hearsVoice(in buffer: AVAudioPCMBuffer) -> Bool {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return false }
+        let count = Int(buffer.frameLength)
+        var sum: Float = 0
+        for i in 0..<count { sum += channel[i] * channel[i] }
+        let level = (sum / Float(count)).squareRoot()
+
+        let isVoice = level > max(noiseFloor * Self.voiceRatio, Self.minimumVoiceLevel)
+        // The floor follows quiet sound quickly and loud sound only slowly
+        let rate: Float = level < noiseFloor ? 0.2 : (isVoice ? 0.002 : 0.05)
+        noiseFloor += (level - noiseFloor) * rate
+        noiseFloor = max(noiseFloor, 0.0005)
+
+        guard isVoice, Date().timeIntervalSince(lastReport) >= Self.reportInterval else { return false }
+        lastReport = Date()
+        return true
     }
 }

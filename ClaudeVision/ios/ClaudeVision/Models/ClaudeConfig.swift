@@ -5,7 +5,7 @@ struct ClaudeConfig: Codable {
     var gatewayPort: Int = 18790
     var videoFrameInterval: TimeInterval = 1.0
     var videoJPEGQuality: Double = 0.85
-    var speechPauseThreshold: TimeInterval = 1.5
+    var speechPauseThreshold: TimeInterval = 2.5
     var elevenLabsAPIKey: String = ""
     var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel (default)
     var channelToken: String = ""
@@ -33,6 +33,7 @@ struct ClaudeConfig: Codable {
     // MARK: - Persistence
 
     private static let storageKey = "ClaudeConfig"
+    private static let longerPauseKey = "longerPauseApplied"
 
     func save() {
         if let data = try? JSONEncoder().encode(self) {
@@ -42,8 +43,16 @@ struct ClaudeConfig: Codable {
 
     static func load() -> ClaudeConfig {
         guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let config = try? JSONDecoder().decode(ClaudeConfig.self, from: data) else {
+              var config = try? JSONDecoder().decode(ClaudeConfig.self, from: data) else {
             return ClaudeConfig()
+        }
+        // Once: the old default of 1.5 s cut people off, and it was saved with the other settings
+        if !UserDefaults.standard.bool(forKey: longerPauseKey) {
+            UserDefaults.standard.set(true, forKey: longerPauseKey)
+            if config.speechPauseThreshold == 1.5 {
+                config.speechPauseThreshold = 2.5
+                config.save()
+            }
         }
         return config
     }

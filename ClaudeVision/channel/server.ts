@@ -24,6 +24,7 @@ const STORE_FILE = join(STATE_DIR, 'conversations.json')
 const MCP_CONFIG_FILE = join(STATE_DIR, 'mcp.json')
 const CLAUDE_BIN = process.env.VISIONCLAUDE_CLAUDE ?? 'claude'
 const MODEL = process.env.VISIONCLAUDE_MODEL ?? ''
+const EFFORT = process.env.VISIONCLAUDE_EFFORT ?? '' // low, medium, high, xhigh or max
 const TTS_URL = process.env.VISIONCLAUDE_TTS_URL ?? 'http://127.0.0.1:18791/tts'
 const PERMISSION_MODE = process.env.VISIONCLAUDE_PERMISSION_MODE ?? 'auto'
 const SESSION_DIR = process.env.VISIONCLAUDE_CWD ?? join(homedir(), 'visionclaude-session')
@@ -282,6 +283,7 @@ async function handOff(conversation: Conversation): Promise<string | undefined> 
     '--allowedTools', 'mcp__glasses__look',
     ...(REMOTE_SETTING_SOURCES ? ['--setting-sources', REMOTE_SETTING_SOURCES] : []),
     ...(MODEL ? ['--model', MODEL] : []),
+    ...(EFFORT ? ['--effort', EFFORT] : []),
   ]
   const started = Bun.spawnSync(args, { stdout: 'ignore', stderr: 'pipe' })
   if (started.exitCode !== 0) return `Could not start Remote Control: ${started.stderr.toString().trim()}`
@@ -483,6 +485,7 @@ function startSession(conversation: Conversation): Session {
     '--allowedTools', 'mcp__glasses__look',
     '--append-system-prompt', SYSTEM_PROMPT,
     ...(MODEL ? ['--model', MODEL] : []),
+    ...(EFFORT ? ['--effort', EFFORT] : []),
     ...(conversation.started ? ['--resume', conversation.id] : ['--session-id', conversation.id]),
   ]
   const proc = Bun.spawn(args, { cwd: SESSION_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
