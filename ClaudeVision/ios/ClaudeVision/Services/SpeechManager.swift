@@ -692,10 +692,10 @@ class SpeechManager: NSObject, ObservableObject {
         utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
 
-        if let premiumVoice = AVSpeechSynthesisVoice.speechVoices().first(where: {
-            $0.language == "en-US" && $0.quality == .enhanced
-        }) {
-            utterance.voice = premiumVoice
+        let voices = AVSpeechSynthesisVoice.speechVoices().filter { $0.language == "en-US" }
+        if let bestVoice = voices.first(where: { $0.quality == .premium })
+            ?? voices.first(where: { $0.quality == .enhanced }) {
+            utterance.voice = bestVoice
         }
 
         _ = listenForInterruption(of: text)

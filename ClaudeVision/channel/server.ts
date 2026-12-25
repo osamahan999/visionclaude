@@ -193,6 +193,8 @@ function broadcast(m: WireOut) {
 let ttsAvailable = false
 
 async function generateTTS(text: string): Promise<string | undefined> {
+  // Off: the phone speaks replies with its own voice, no local synthesis
+  if (process.env.VISIONCLAUDE_TTS === 'off') return undefined
   try {
     const resp = await fetch(TTS_URL, {
       method: 'POST',
