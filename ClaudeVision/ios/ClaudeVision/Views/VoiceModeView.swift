@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Full-screen voice conversation: an orb that shows whether Claude is listening,
-/// thinking or speaking, with mute and close buttons. Closing it keeps the mic as it is.
+/// thinking or speaking, with mute and close buttons. The mic is open while it is shown.
 struct VoiceModeView: View {
     @ObservedObject var viewModel: SessionViewModel
     @Environment(\.dismiss) private var dismiss
@@ -14,11 +14,6 @@ struct VoiceModeView: View {
                 HStack(alignment: .top) {
                     cameraThumbnail
                     Spacer()
-                    if viewModel.isPrivate {
-                        Image(systemName: "lock.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(Color.green)
-                    }
                     Text(viewModel.currentConversationTitle.isEmpty ? "New conversation" : viewModel.currentConversationTitle)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.secondary)
@@ -101,6 +96,8 @@ struct VoiceModeView: View {
                 .padding(.bottom, 28)
             }
         }
+        .onAppear { viewModel.setVoiceMode(true) }
+        .onDisappear { viewModel.setVoiceMode(false) }
     }
 
     // MARK: - Live speech

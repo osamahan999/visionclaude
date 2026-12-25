@@ -266,11 +266,6 @@ class SpeechManager: NSObject, ObservableObject {
     // MARK: - STT (Apple Speech — on-device)
 
     func startListening() throws {
-        if PrivateMode.isOn, speechRecognizer?.supportsOnDeviceRecognition != true {
-            throw NSError(domain: "SpeechManager", code: -2, userInfo: [
-                NSLocalizedDescriptionKey: "This iPhone has no on-device speech recognition for English, so private mode cannot listen",
-            ])
-        }
         // Stop any current speech first, then wait for audio session to settle
         if isSpeaking {
             stopSpeaking()
@@ -375,8 +370,7 @@ class SpeechManager: NSObject, ObservableObject {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
 
-        // In private mode never let Apple's servers hear it: without on-device recognition it fails instead
-        if PrivateMode.isOn || speechRecognizer?.supportsOnDeviceRecognition == true {
+        if speechRecognizer?.supportsOnDeviceRecognition == true {
             request.requiresOnDeviceRecognition = true
         }
 
@@ -655,7 +649,7 @@ class SpeechManager: NSObject, ObservableObject {
     func speak(_ text: String) {
         isSpeaking = true
 
-        if let client = elevenLabsClient, !PrivateMode.isOn {
+        if let client = elevenLabsClient {
             speakWithElevenLabs(client, text: text)
         } else {
             speakWithApple(text)

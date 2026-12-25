@@ -50,8 +50,6 @@ class SessionViewModel: ObservableObject {
     @Published var conversations: [ConversationSummary] = []
     @Published var currentConversationId: String?
     @Published var currentConversationTitle: String = ""
-    /// Talking to the private model on the server instead of Claude.
-    @Published private(set) var isPrivate = PrivateMode.isOn
     @Published private(set) var isTakingPhoto = false
 
     // QR/Barcode toast
@@ -75,6 +73,7 @@ class SessionViewModel: ObservableObject {
 
     // Conversation mode: while true, the mic reopens by itself whenever nothing else is happening.
     @Published private(set) var wantsListening = false
+    private var isVoiceMode = false
     private var listeningWatchdog: Timer?
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
@@ -144,7 +143,7 @@ class SessionViewModel: ObservableObject {
                 if status == "connected" {
                     self.state = .idle
                     self.errorMessage = nil
-                    self.wantsListening = true
+                    self.wantsListening = self.isVoiceMode
                     try? AudioSessionManager.shared.configureForVoiceChat()
                     self.startActiveFrameSource()
                     await self.loadCurrentConversation()
@@ -350,9 +349,10 @@ class SessionViewModel: ObservableObject {
                     AudioSessionManager.shared.routeToBluetoothMicIfAvailable()
                 }
             }
-            if isConnected && !speechManager.isListening {
+            if isConnected && wantsListening && !speechManager.isListening {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-                    self?.startListening()
+                    guard let self, self.wantsListening else { return }
+                    self.startListening()
                 }
             }
         }
@@ -380,6 +380,12 @@ class SessionViewModel: ObservableObject {
     // MARK: - Interrupt
 
     func interruptSpeaking() {
+        guard wantsListening else {
+            dropInterimLines()
+            speechManager.stopSpeaking()
+            state = isProcessing ? .thinking : .idle
+            return
+        }
         // Set first, so the end of playback does not also restart the mic and lose the first words
         state = .listening
         dropInterimLines()
@@ -388,12 +394,25 @@ class SessionViewModel: ObservableObject {
         if speechManager.stopSpeakingAndKeepListening() { return }
         // Brief delay for audio session to settle after stopping playback
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self, !self.speechManager.isListening else { return }
+            guard let self, self.wantsListening, !self.speechManager.isListening else { return }
             self.startListening()
         }
     }
 
     // MARK: - Voice
+
+    /// The mic is open by itself only while the voice screen is.
+    func setVoiceMode(_ on: Bool) {
+        isVoiceMode = on
+        wantsListening = on && isConnected
+        if wantsListening {
+            if !speechManager.isListening && !speechManager.isSpeaking { startListening() }
+        } else {
+            speechManager.stopListening()
+            currentTranscription = ""
+            if isConnected && !speechManager.isSpeaking { state = isProcessing ? .thinking : .idle }
+        }
+    }
 
     func toggleListening() {
         if speechManager.isListening {
@@ -491,9 +510,9 @@ class SessionViewModel: ObservableObject {
         // Talking again before the reply adds to the message Claude is already working on
         let isAddition = isProcessing
         guard !isAddition || bridge.mode == .channel else { return }
-        if PrivateMode.isOn, bridge.mode != .channel {
-            errorMessage = "Private mode needs the home server. Nothing was sent."
-            return
+        if !isVoiceMode { // the mic button in the chat takes one message
+            wantsListening = false
+            speechManager.stopListening()
         }
         isProcessing = true
 
@@ -514,6 +533,7 @@ class SessionViewModel: ObservableObject {
             bridge.sendMessage(text: text, source: source, mode: mode, lastReplyUnheard: lastReplyUnheard)
             lastReplyUnheard = false
             keepListening()
+            print("[Session] Sent to channel: \"\(text)\" [mode: \(modeManager.activeMode.name)]")
             // Reply comes back via onReply callback — don't set isProcessing = false here
 
         } else {
@@ -557,14 +577,12 @@ class SessionViewModel: ObservableObject {
         guard isConnected, !isTakingPhoto else { return }
         isTakingPhoto = true
         defer { isTakingPhoto = false }
-        let wasPrivate = PrivateMode.isOn
         guard let photo = await capturePhotoForLook() else {
             errorMessage = activeFrameSource == .rayBan
                 ? "No photo came from the glasses. Check that they are on and connected in Settings."
                 : "The phone camera is not ready."
             return
         }
-        guard wasPrivate == PrivateMode.isOn else { return } // switched while the photo was taken
         await sendPhoto(photo, text: text)
     }
 
@@ -613,23 +631,10 @@ class SessionViewModel: ObservableObject {
 
     // MARK: - Conversations
 
-    private func apply(_ response: ConversationListResponse, leavingPrivate: Bool = false) {
-        let serverIsPrivate = response.conversations.first { $0.id == response.current }?.local == true
-        if PrivateMode.isOn && !serverIsPrivate && !leavingPrivate {
-            // Only the switch turns private mode off, so bring the server along instead
-            Task { await setPrivate(true) }
-            return
-        }
+    private func apply(_ response: ConversationListResponse) {
         conversations = response.conversations
         currentConversationId = response.current
-        let current = response.conversations.first { $0.id == response.current }
-        currentConversationTitle = current?.title ?? ""
-        let nowPrivate = current?.local == true
-        if nowPrivate != PrivateMode.isOn {
-            speechManager.stopListening() // half a sentence must not go to the other model
-            PrivateMode.isOn = nowPrivate
-        }
-        isPrivate = nowPrivate
+        currentConversationTitle = response.conversations.first { $0.id == response.current }?.title ?? ""
         if let messages = response.messages {
             transcript = messages.map { message in
                 switch message.role {
@@ -647,8 +652,6 @@ class SessionViewModel: ObservableObject {
     private func leaveCurrentExchange() {
         speechQueue.removeAll()
         speechManager.stopSpeaking()
-        speechManager.stopListening() // it opens again by itself, without what was half said
-        currentTranscription = ""
         isProcessing = false
         errorMessage = nil
         if isConnected && state != .listening {
@@ -682,17 +685,6 @@ class SessionViewModel: ObservableObject {
             apply(try await bridge.selectConversation(id: id))
         } catch {
             errorMessage = "Could not open that conversation"
-        }
-    }
-
-    func setPrivate(_ on: Bool) async {
-        leaveCurrentExchange()
-        if on { PrivateMode.isOn = true } // from this moment, whatever the server answers
-        do {
-            apply(try await bridge.setPrivate(on), leavingPrivate: !on)
-        } catch {
-            isPrivate = PrivateMode.isOn
-            errorMessage = on ? "Private mode could not start on the server. Nothing you say is sent." : "Could not leave private mode"
         }
     }
 
