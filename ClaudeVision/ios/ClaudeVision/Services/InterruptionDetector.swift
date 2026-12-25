@@ -23,7 +23,8 @@ struct InterruptionDetector {
     }
 
     /// `needsPhrase`: only the trigger phrase or a stop word counts, so other people talking does not.
-    func isInterruption(_ heardText: String, needsPhrase: Bool) -> Bool {
+    /// `isHeld`: a voice already paused Claude, so one new word is enough.
+    func isInterruption(_ heardText: String, needsPhrase: Bool, isHeld: Bool) -> Bool {
         if needsPhrase, !spokenPhrase, TriggerPhrase.message(in: heardText) != nil { return true }
         let heard = Array(Self.words(in: heardText).suffix(4))
         if let last = heard.last, Self.stopWords.contains(last), !spokenWords.contains(last) {
@@ -36,6 +37,7 @@ struct InterruptionDetector {
             let leadsReply = index + 1 < heard.count && spokenPairs.contains("\(heard[index]) \(heard[index + 1])")
             return !followsReply && !leadsReply
         }
+        if isHeld, let last = unexplained.last, last == heard.indices.last { return true }
         return unexplained.count >= 2
     }
 

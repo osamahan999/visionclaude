@@ -2,7 +2,8 @@ import Foundation
 
 /// The optional "Hey Claude" phrase. While it is on, speech is ignored until the phrase is heard.
 enum TriggerPhrase {
-    static let settingKey = "triggerPhrase"
+    // Renamed so the switch starts off again: talking normally is the default
+    static let settingKey = "waitForTriggerPhrase"
     static let spoken = "Hey Claude"
 
     static var isEnabled: Bool { UserDefaults.standard.bool(forKey: settingKey) }

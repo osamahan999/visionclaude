@@ -85,6 +85,7 @@ class ElevenLabsTTSClient {
 class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
     static let shared = AudioDataPlayer()
     private var player: AVAudioPlayer?
+    private var isPaused = false
     private var completion: (() -> Void)?
 
     /// `keepsMicOpen` leaves the audio session in its recording setup so the user can interrupt.
@@ -107,7 +108,20 @@ class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
         }
     }
 
+    func pause() {
+        guard let player, player.isPlaying else { return }
+        player.pause()
+        isPaused = true
+    }
+
+    func resume() {
+        guard isPaused else { return }
+        isPaused = false
+        player?.play()
+    }
+
     func stop() {
+        isPaused = false
         player?.stop()
         player = nil
         completion?()
@@ -144,6 +158,18 @@ class SpeechManager: NSObject, ObservableObject {
     var canInterrupt: () -> Bool = { false }
     /// Called just before playback stops because the user started talking.
     var onInterrupted: (() -> Void)?
+
+    // A voice over Claude's pauses the playback at once. Words then make it a real interruption;
+    // without any it was a noise, and playback goes on where it stopped.
+    private var isHeld = false
+    private var holdTimer: Timer?
+    private var voicedTime: TimeInterval = 0
+    private var lastVoiced = Date.distantPast
+    private var speakingStarted = Date.distantPast
+    /// How far above the background a voice must be. Goes up after each false alarm in a reply.
+    private var holdRatio: Float = 3.5
+    private static let voiceBeforeHold: TimeInterval = 0.2
+    private static let holdTime: TimeInterval = 1.5
 
     // Trigger phrase: what the words being heard are for
     private enum Capture {
@@ -294,11 +320,11 @@ class SpeechManager: NSObject, ObservableObject {
         }
 
         let meter = VoiceLevelMeter()
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: recordingFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: recordingFormat) { [weak self] buffer, _ in
             self?.recognitionRequest?.append(buffer)
             // Thinking sounds ("hmm") often give no words, so the voice itself keeps the turn open
-            if meter.hearsVoice(in: buffer) {
-                Task { @MainActor in self?.voiceHeard() }
+            if let voice = meter.voice(in: buffer) {
+                Task { @MainActor in self?.voiceHeard(voice) }
             }
         }
 
@@ -350,7 +376,7 @@ class SpeechManager: NSObject, ObservableObject {
         lastHeardText = text
         if let detector = interruptionDetector {
             let needsPhrase = TriggerPhrase.isEnabled
-            guard detector.isInterruption(text, needsPhrase: needsPhrase) else {
+            guard detector.isInterruption(text, needsPhrase: needsPhrase, isHeld: isHeld) else {
                 if isFinal { closeMic() }
                 return
             }
@@ -392,11 +418,50 @@ class SpeechManager: NSObject, ObservableObject {
     private static let voiceOnlyHoldLimit: TimeInterval = 8
 
     /// Sound that is clearly a voice, while the user is saying their message: not silence yet.
-    private func voiceHeard() {
-        guard isListening, interruptionDetector == nil, silenceTimer != nil else { return }
+    private func voiceHeard(_ voice: VoiceLevelMeter.Voice) {
+        if interruptionDetector != nil {
+            holdIfUserIsTalking(voice)
+            return
+        }
+        guard isListening, silenceTimer != nil else { return }
         guard !transcribedText.isEmpty || capture == .afterPhrase || capture == .message else { return }
         guard Date().timeIntervalSince(lastHeard) < Self.voiceOnlyHoldLimit else { return }
         resetSilenceTimer()
+    }
+
+    /// Pause Claude as soon as a voice has lasted a moment, before any word is recognized.
+    private func holdIfUserIsTalking(_ voice: VoiceLevelMeter.Voice) {
+        guard isListening, isSpeaking, !isHeld, !TriggerPhrase.isEnabled, voice.ratio >= holdRatio,
+              Date().timeIntervalSince(speakingStarted) > 0.5 else { return }
+        let now = Date()
+        // A knock or a click is one short burst; a voice goes on
+        if now.timeIntervalSince(lastVoiced) > voice.duration + 0.15 { voicedTime = 0 }
+        lastVoiced = now
+        voicedTime += voice.duration
+        guard voicedTime > voice.duration, voicedTime >= Self.voiceBeforeHold else { return }
+
+        isHeld = true
+        AudioDataPlayer.shared.pause()
+        appleSynthesizer.pauseSpeaking(at: .immediate)
+        holdTimer = Timer.scheduledTimer(withTimeInterval: Self.holdTime, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isHeld else { return }
+                self.holdRatio *= 1.5
+                self.releaseHold(resume: true)
+            }
+        }
+    }
+
+    private func releaseHold(resume: Bool) {
+        holdTimer?.invalidate()
+        holdTimer = nil
+        voicedTime = 0
+        guard isHeld else { return }
+        isHeld = false
+        if resume {
+            AudioDataPlayer.shared.resume()
+            appleSynthesizer.continueSpeaking()
+        }
     }
 
     private func message(in text: String) -> String {
@@ -444,6 +509,8 @@ class SpeechManager: NSObject, ObservableObject {
         guard InterruptionDetector.isEnabled, canInterrupt() else { return false }
         try? AudioSessionManager.shared.configureForVoiceChat()
         interruptionDetector = InterruptionDetector(spokenText: text)
+        holdRatio = 3.5
+        speakingStarted = Date()
         do {
             try openMic()
             return true
@@ -473,6 +540,7 @@ class SpeechManager: NSObject, ObservableObject {
     }
 
     private func closeMic() {
+        releaseHold(resume: true) // nothing can confirm the interruption any more
         silenceTimer?.invalidate()
         silenceTimer = nil
         audioEngine.stop()
@@ -559,6 +627,7 @@ class SpeechManager: NSObject, ObservableObject {
     }
 
     func stopSpeaking() {
+        releaseHold(resume: false)
         if interruptionDetector != nil { stopListening() }
         AudioDataPlayer.shared.stop()
         appleSynthesizer.stopSpeaking(at: .immediate)
@@ -657,28 +726,29 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 
 /// Tells voice from background noise by loudness. Used only on the audio tap's thread.
 final class VoiceLevelMeter: @unchecked Sendable {
+    struct Voice: Sendable {
+        let ratio: Float // how many times louder than the background
+        let duration: TimeInterval
+    }
+
     private var noiseFloor: Float = 0.005
-    private var lastReport = Date.distantPast
     private static let voiceRatio: Float = 3
     private static let minimumVoiceLevel: Float = 0.01
-    private static let reportInterval: TimeInterval = 0.2
 
-    /// True at most every 0.2 s while the buffer is clearly louder than the background.
-    func hearsVoice(in buffer: AVAudioPCMBuffer) -> Bool {
-        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return false }
+    /// Set while the buffer is clearly louder than the background.
+    func voice(in buffer: AVAudioPCMBuffer) -> Voice? {
+        guard let channel = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return nil }
         let count = Int(buffer.frameLength)
         var sum: Float = 0
         for i in 0..<count { sum += channel[i] * channel[i] }
         let level = (sum / Float(count)).squareRoot()
+        let ratio = level / noiseFloor
 
-        let isVoice = level > max(noiseFloor * Self.voiceRatio, Self.minimumVoiceLevel)
+        let isVoice = ratio > Self.voiceRatio && level > Self.minimumVoiceLevel
         // The floor follows quiet sound quickly and loud sound only slowly
         let rate: Float = level < noiseFloor ? 0.2 : (isVoice ? 0.002 : 0.05)
-        noiseFloor += (level - noiseFloor) * rate
-        noiseFloor = max(noiseFloor, 0.0005)
+        noiseFloor = max(noiseFloor + (level - noiseFloor) * rate, 0.0005)
 
-        guard isVoice, Date().timeIntervalSince(lastReport) >= Self.reportInterval else { return false }
-        lastReport = Date()
-        return true
+        return isVoice ? Voice(ratio: ratio, duration: Double(count) / buffer.format.sampleRate) : nil
     }
 }
