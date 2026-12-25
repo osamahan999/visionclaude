@@ -32,6 +32,9 @@ targets:
         META_APP_ID: ""
         CLIENT_TOKEN: ""
         SWIFT_VERSION: "5.9"
+        # Full 12MP glasses photos (developer/beta channel only). Enable for a dev build with:
+        #   xcodebuild ... 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) GLASSES_FULL_RES'
+        # or add GLASSES_FULL_RES to Active Compilation Conditions in Xcode.
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 

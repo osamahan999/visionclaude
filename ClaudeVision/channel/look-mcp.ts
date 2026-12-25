@@ -21,8 +21,24 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
     {
       name: 'look',
       description:
-        'Take one photo with the camera of the user\'s glasses (or phone) and see it. Use only when the user asks you to look at, see, read, identify or check something in front of them.',
-      inputSchema: { type: 'object', properties: {} },
+        'Take one photo with the camera of the user\'s glasses (or phone) and see it. Use only when the user asks you to look at, see, read, identify or check something in front of them. Photos wider than 1568px are shrunk before you see them; to read small text, pass crop to see one region at full detail, and use_last_photo to zoom into the photo you just took instead of taking a new one.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          crop: {
+            type: 'object',
+            description: 'Region to see at full detail, as fractions of the photo from 0 to 1, measured from the top-left corner. Example: the top-right quarter is {"x":0.5,"y":0,"width":0.5,"height":0.5}.',
+            properties: {
+              x: { type: 'number' },
+              y: { type: 'number' },
+              width: { type: 'number' },
+              height: { type: 'number' },
+            },
+            required: ['x', 'y', 'width', 'height'],
+          },
+          use_last_photo: { type: 'boolean', description: 'Reuse the last photo this tool took instead of taking a new one. Use with crop.' },
+        },
+      },
     },
     {
       name: 'check_back',
@@ -74,6 +90,68 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }))
 
+// ── Seeing big photos ───────────────────────────────────────────────────────
+// Claude's API shrinks images whose long edge is over about 1568px, and refuses images
+// over 5MB, so a full 12MP glasses photo is shrunk (or cropped) before it is sent.
+// The full-resolution file stays on disk untouched. Needs ImageMagick (`magick`);
+// without it the photo is sent as it is.
+const MAX_SIDE = 1568
+let lastPhotoPath: string | undefined
+
+type Crop = { x: number; y: number; width: number; height: number }
+
+function parseCrop(raw: unknown): Crop | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const c = raw as Record<string, unknown>
+  const n = (v: unknown) => Math.min(Math.max(Number(v) || 0, 0), 1)
+  const x = n(c.x), y = n(c.y)
+  const width = Math.min(n(c.width), 1 - x), height = Math.min(n(c.height), 1 - y)
+  if (width <= 0 || height <= 0) return undefined
+  if (x === 0 && y === 0 && width === 1 && height === 1) return undefined
+  return { x, y, width, height }
+}
+
+async function magick(args: string[]): Promise<Buffer | undefined> {
+  try {
+    const proc = Bun.spawn(['magick', ...args], { stdout: 'pipe', stderr: 'ignore' })
+    const out = Buffer.from(await new Response(proc.stdout).arrayBuffer())
+    return (await proc.exited) === 0 && out.length > 0 ? out : undefined
+  } catch {
+    return undefined
+  }
+}
+
+async function lookResult(path: string, crop: Crop | undefined) {
+  const original = readFileSync(path)
+  // Width and height after EXIF rotation, so crop fractions match what Claude saw.
+  const size = (await magick([path, '-auto-orient', '-format', '%w %h', 'info:']))?.toString().trim().split(' ').map(Number)
+  const [w, h] = size && size.length === 2 && size.every(v => v > 0) ? size : [0, 0]
+  const note = (text: string) => ({ type: 'text' as const, text })
+  const image = (data: Buffer) => ({ type: 'image' as const, data: data.toString('base64'), mimeType: 'image/jpeg' })
+
+  if (!w) return { content: [image(original)] }
+  if (!crop) {
+    // Small photos (the 1440x1080 production default) go out byte-for-byte as before.
+    if (Math.max(w, h) <= MAX_SIDE && original.length < 3_500_000) return { content: [image(original)] }
+    const shrunk = await magick([path, '-auto-orient', '-resize', `${MAX_SIDE}x${MAX_SIDE}>`, '-quality', '90', 'jpeg:-'])
+    return {
+      content: [
+        image(shrunk ?? original),
+        note(`Photo is ${w}x${h}, shown shrunk. Full file: ${path}. To read small text, call look again with use_last_photo and a crop.`),
+      ],
+    }
+  }
+  const cw = Math.max(1, Math.round(crop.width * w)), ch = Math.max(1, Math.round(crop.height * h))
+  const cx = Math.round(crop.x * w), cy = Math.round(crop.y * h)
+  const cropped = await magick([
+    path, '-auto-orient', '-crop', `${cw}x${ch}+${cx}+${cy}`, '+repage',
+    '-resize', `${MAX_SIDE}x${MAX_SIDE}>`, '-quality', '92', 'jpeg:-',
+  ])
+  if (!cropped) return { content: [image(original), note('Could not crop the photo; this is the whole photo.')] }
+  const scaled = Math.max(cw, ch) > MAX_SIDE ? ', shrunk to fit; crop a smaller region for more detail' : ' at full detail'
+  return { content: [image(cropped), note(`Region ${cw}x${ch} at (${cx},${cy}) of the ${w}x${h} photo${scaled}. Full file: ${path}.`)] }
+}
+
 async function callServer(path: string, body: unknown) {
   const resp = await fetch(`http://127.0.0.1:${PORT}${path}`, {
     method: 'POST',
@@ -109,18 +187,24 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
     if (req.params.name !== 'look') {
       return { content: [{ type: 'text', text: `unknown tool: ${req.params.name}` }], isError: true }
     }
-    const resp = await fetch(`http://127.0.0.1:${PORT}/internal/look`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${TOKEN}` },
-    })
-    if (!resp.ok) {
-      return {
-        content: [{ type: 'text', text: 'No photo arrived. The camera is not connected or did not respond; tell the user briefly.' }],
-        isError: true,
+    let path: string
+    if (args.use_last_photo === true && lastPhotoPath) {
+      path = lastPhotoPath
+    } else {
+      const resp = await fetch(`http://127.0.0.1:${PORT}/internal/look`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${TOKEN}` },
+      })
+      if (!resp.ok) {
+        return {
+          content: [{ type: 'text', text: 'No photo arrived. The camera is not connected or did not respond; tell the user briefly.' }],
+          isError: true,
+        }
       }
+      path = ((await resp.json()) as { path: string }).path
+      lastPhotoPath = path
     }
-    const { path } = (await resp.json()) as { path: string }
-    return { content: [{ type: 'image', data: readFileSync(path).toString('base64'), mimeType: 'image/jpeg' }] }
+    return await lookResult(path, parseCrop(args.crop))
   } catch (err) {
     return { content: [{ type: 'text', text: `${req.params.name} failed: ${err instanceof Error ? err.message : err}` }], isError: true }
   }

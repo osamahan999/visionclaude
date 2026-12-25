@@ -33,7 +33,7 @@ const REMOTE_SETTING_SOURCES = process.env.VISIONCLAUDE_REMOTE_SETTING_SOURCES ?
 const GLASSES_TOOLS = 'mcp__glasses__look,mcp__glasses__check_back,mcp__glasses__set_report_mode,mcp__glasses__my_work,mcp__glasses__music'
 const DEFAULT_UPDATE_SECONDS = 45
 const REPLY_TIMEOUT_MS = 900_000
-const PHOTO_TIMEOUT_MS = 12_000
+const PHOTO_TIMEOUT_MS = Number(process.env.VISIONCLAUDE_PHOTO_TIMEOUT_MS) || 12_000 // raise (e.g. 45000) for full-res glasses photos
 const KEPT_MESSAGES = 60
 
 for (const dir of [STATE_DIR, INBOX_DIR, OUTBOX_DIR, WORK_DIR, MCP_DIR, SESSION_DIR]) mkdirSync(dir, { recursive: true })

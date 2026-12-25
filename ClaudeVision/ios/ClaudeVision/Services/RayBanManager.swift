@@ -36,6 +36,17 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var photoContinuation: CheckedContinuation<Data?, Never>?
     private var photoRequestId = 0
     private let photoMaxSide: CGFloat = 2048
+
+    // Full 12MP (4032x3024) glasses photos through the experimental standalone `camera.photo`
+    // capability (DAT SDK 1.0+). Meta allows it on developer/beta release channels only, so it
+    // is compiled in only when the GLASSES_FULL_RES Swift compilation condition is set.
+    // Without the flag, photos come from `stream.capturePhoto` at 1440x1080 as before.
+    #if GLASSES_FULL_RES
+    private var photoState: PhotoState = .stopped
+    private var photoTokens: [AnyListenerToken] = []
+    /// The video stream is stopped on purpose for a full-res photo; don't tear the camera down.
+    private var isStreamPausedForPhoto = false
+    #endif
     private var isWaitingForDevice = false
     private var noDeviceTimeoutTask: Task<Void, Never>?
 
@@ -262,6 +273,9 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
                     self.isRunning = true
                     self.connectionStatus = .connected
                 case .stopped:
+                    #if GLASSES_FULL_RES
+                    if self.isStreamPausedForPhoto { return }
+                    #endif
                     self.isRunning = false
                     self.streamTokens = []
                     self.camera?.stop()
@@ -318,6 +332,11 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     func capturePhoto(timeout: TimeInterval = 5.0) async -> Data? {
         guard isRunning, let camera, photoContinuation == nil else { return nil }
+        #if GLASSES_FULL_RES
+        if let data = await captureFullResPhoto(camera) { return data }
+        print("[RayBan] Full-res photo failed; falling back to stream photo")
+        guard isRunning, photoContinuation == nil else { return nil }
+        #endif
         guard camera.stream.capturePhoto(format: .jpeg) else {
             print("[RayBan] Photo capture refused")
             return nil
@@ -334,6 +353,81 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
         }
     }
+
+    #if GLASSES_FULL_RES
+    /// Stops the video stream (the standalone photo needs the camera to itself), takes one
+    /// photo at `.full` resolution, then starts the stream again. Returns the JPEG untouched.
+    private func captureFullResPhoto(_ camera: MWDATCamera.Camera) async -> Data? {
+        let photo = camera.photo
+        if photoTokens.isEmpty { observePhoto(photo) }
+
+        isStreamPausedForPhoto = true
+        camera.stream.stop()
+        _ = await waitUntil(timeout: 3) { camera.stream.state == .stopped }
+
+        defer {
+            photo.stop()
+            camera.stream.start()
+            // Keep ignoring the stream's own .stopped until it is back (or clearly isn't).
+            Task { @MainActor [weak self] in
+                _ = await self?.waitUntil(timeout: 8) { camera.stream.state == .streaming }
+                self?.isStreamPausedForPhoto = false
+            }
+        }
+
+        if photoState != .started { photo.start() }
+        guard await waitUntil(timeout: 8, { [weak self] in self?.photoState == .started }) else {
+            print("[RayBan] Photo capability did not start (\(photoState))")
+            return nil
+        }
+
+        photoRequestId += 1
+        let requestId = photoRequestId
+        let data: Data? = await withCheckedContinuation { continuation in
+            photoContinuation = continuation
+            photo.capturePhoto(resolution: .full, quality: .high)
+            Task { @MainActor [weak self] in
+                // 12MP over Bluetooth can take a while if Wi-Fi isn't up; DAT 1.2 fixes that.
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                guard let self, self.photoRequestId == requestId else { return }
+                print("[RayBan] Full-res photo timed out")
+                self.finishPhoto(nil)
+            }
+        }
+        return data
+    }
+
+    private func observePhoto(_ photo: Photo) {
+        let stateToken = photo.statePublisher.listen { [weak self] state in
+            Task { @MainActor [weak self] in
+                print("[RayBan] Photo state: \(state)")
+                self?.photoState = state
+            }
+        }
+        let dataToken = photo.photoDataPublisher.listen { [weak self] capture in
+            Task { @MainActor [weak self] in
+                print("[RayBan] Full-res photo received (\(capture.imageData.count) bytes)")
+                self?.finishPhoto(capture.imageData)
+            }
+        }
+        let errorToken = photo.errorPublisher.listen { [weak self] error in
+            Task { @MainActor [weak self] in
+                print("[RayBan] Photo error: \(error)")
+                self?.finishPhoto(nil)
+            }
+        }
+        photoTokens = [stateToken, dataToken, errorToken]
+    }
+
+    private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while !condition() {
+            if Date() >= deadline { return false }
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        return true
+    }
+    #endif
 
     private func finishPhoto(_ data: Data?) {
         guard let continuation = photoContinuation else { return }
@@ -367,6 +461,11 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func teardown() {
         finishPhoto(nil)
+        #if GLASSES_FULL_RES
+        photoTokens = []
+        photoState = .stopped
+        isStreamPausedForPhoto = false
+        #endif
         streamTokens = []
         sessionTokens = []
         camera?.stop()
