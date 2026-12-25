@@ -14,6 +14,7 @@ import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 import { music, type MusicRequest } from './spotify'
+import { classify, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
 const PORT = Number(process.env.VISIONCLAUDE_PORT ?? 18790)
@@ -182,6 +183,7 @@ type WireOut =
   | { type: 'status'; status: string }
   | { type: 'capture'; id: string }
   | { type: 'conversation'; id: string; title: string }
+  | { type: 'cancel'; id: string } // stop saying this reply, or drop it from the queue
 
 const clients = new Set<ServerWebSocket<unknown>>()
 let seq = 0
@@ -221,19 +223,23 @@ async function generateTTS(text: string): Promise<string | undefined> {
 // One at a time, so a short answer cannot overtake the line said before it.
 let voiceQueue: Promise<void> = Promise.resolve()
 
-function speak(message: Omit<Extract<WireOut, { type: 'reply' | 'interim' }>, 'id' | 'audio_url'>, onUndelivered?: () => void) {
+function speak(message: Omit<Extract<WireOut, { type: 'reply' | 'interim' }>, 'id' | 'audio_url'>, onUndelivered?: () => void, screen?: Screen) {
   voiceQueue = voiceQueue.then(async () => {
+    if (screen?.cancelled) return log(`filter: not speaking "${message.text.slice(0, 60)}"`)
     const audioUrl = clients.size > 0 ? await generateTTS(message.text) : undefined
+    if (screen?.cancelled) return log(`filter: not speaking "${message.text.slice(0, 60)}"`)
     const left = message.conversation !== store.current
     if (clients.size === 0 || left) return onUndelivered?.()
-    broadcast({ ...message, id: nextId(), audio_url: audioUrl } as WireOut)
+    const id = nextId()
+    screen?.replyIds.push(id)
+    broadcast({ ...message, id, audio_url: audioUrl } as WireOut)
   }).catch(e => log(`could not send a reply: ${e}`))
 }
 
 /** Speak an answer, or keep it until the phone is back on its conversation. */
-function speakAnswer(conversation: Conversation, text: string, background: boolean) {
+function speakAnswer(conversation: Conversation, text: string, background: boolean, screen?: Screen) {
   speak({ type: 'reply', text, conversation: conversation.id, background }, () => {
-    if (!store.conversations.includes(conversation)) return
+    if (!store.conversations.includes(conversation) || screen?.cancelled) return
     conversation.unheard = [...(conversation.unheard ?? []), text]
     saveStore()
     log(`kept for later (${conversation.id.slice(0, 8)})`)
@@ -242,6 +248,30 @@ function speakAnswer(conversation: Conversation, text: string, background: boole
     } else {
       speak({ type: 'reply', text: `There is an answer for you in the conversation "${conversation.title}".`, conversation: store.current, background: true, stored: true })
     }
+  }, screen)
+}
+
+// ── Utterance filter ────────────────────────────────────────────────────────
+// Each message is also classified by a small model. Replies never wait for it; if every message
+// of a turn turns out to be noise or side talk, what is still queued or being said is stopped.
+type Screen = { pending: number; verdicts: Verdict[]; replyIds: string[]; cancelled: boolean }
+let filterNote = '' // told to Claude with the next message
+
+function screenMessage(screen: Screen, text: string, conversation: Conversation) {
+  const history = conversation.messages
+    .filter(m => m.role === 'user' || m.role === 'assistant')
+    .slice(-6)
+    .map(m => ({ role: m.role as 'user' | 'assistant', text: m.text }))
+  screen.pending++
+  classify(text, history).then(v => {
+    screen.pending--
+    screen.verdicts.push(v)
+    log(`filter: ${v.drop ? 'DROP' : 'pass'} ${v.label} ${v.confidence.toFixed(2)} ${v.ms}ms "${text.slice(0, 60)}"${v.error ? ` (error: ${v.error})` : v.reason ? ` (${v.reason})` : ''}`)
+    if (screen.pending > 0 || screen.cancelled || !screen.verdicts.every(x => x.drop)) return
+    screen.cancelled = true
+    for (const id of screen.replyIds) broadcast({ type: 'cancel', id })
+    const said = screen.replyIds.length ? 'whatever of your reply was not spoken yet was cut off' : 'your reply to it will not be spoken'
+    filterNote = `[A filter judged the user's previous message ("${text.slice(0, 120)}") as ${v.label.replace(/_/g, ' ')}, probably not meant for you, so ${said}. Do not assume they heard it.]\n\n`
   })
 }
 
@@ -360,6 +390,7 @@ type Turn = {
   unread: Set<string> // ids of messages Claude has not picked up yet
   read: boolean // Claude has picked up at least one
   answers: string[]
+  screen?: Screen
 }
 type Session = {
   conversationId: string
@@ -519,7 +550,7 @@ function finishTurn(target: Session, text: string, failed: boolean) {
     remember(conversation, 'assistant', text)
   }
   log(`→ ${text.slice(0, 80)}`)
-  speakAnswer(conversation, text, false)
+  speakAnswer(conversation, text, false, turn.screen)
 }
 
 /** Claude reported on a background job: there is no message waiting for this answer. */
@@ -541,7 +572,7 @@ function sayInterimLine(target: Session) {
   if (!line || !target.turn?.read || !conversation) return
   remember(conversation, 'assistant', line)
   log(`… ${line.slice(0, 80)}`)
-  speak({ type: 'interim', text: line, conversation: conversation.id })
+  speak({ type: 'interim', text: line, conversation: conversation.id }, undefined, target.turn.screen)
 }
 
 function handleEvent(target: Session, event: any) {
@@ -675,6 +706,9 @@ function deliver(text: string, mode: string | undefined, imagePath?: string, las
     return
   }
   const spoken = text.trim() || '(no words)'
+  const screen = target.turn?.screen ?? (FILTER_ENABLED && text.trim() && !imagePath ? { pending: 0, verdicts: [], replyIds: [], cancelled: false } : undefined)
+  if (screen && text.trim() && !imagePath) screenMessage(screen, spoken, conversation)
+  else if (screen) screen.verdicts.push({ label: 'addressed_to_assistant', confidence: 1, drop: false, reason: 'photo or empty message', ms: 0 })
   const lastUserMessage = target.turn && conversation.messages.findLast(m => m.role === 'user')
   if (lastUserMessage) {
     lastUserMessage.text += ` ${spoken}`
@@ -700,7 +734,8 @@ function deliver(text: string, mode: string | undefined, imagePath?: string, las
   const additionNote = target.turn
     ? '[The user added this to the message you were already working on. If you have already answered that one, your answer will be spoken right before this one, so do not repeat it.]\n\n'
     : ''
-  content.push({ type: 'text', text: `${modeNote}${unheardNote}${additionNote}${spoken}` })
+  content.push({ type: 'text', text: `${filterNote}${modeNote}${unheardNote}${additionNote}${spoken}` })
+  filterNote = ''
 
   const timer = setTimeout(() => {
     if (target.turn?.timer === timer) {
@@ -715,7 +750,7 @@ function deliver(text: string, mode: string | undefined, imagePath?: string, las
     target.turn.timer = timer
     target.turn.unread.add(id)
   } else {
-    target.turn = { conversationId: conversation.id, timer, unread: new Set([id]), read: false, answers: [] }
+    target.turn = { conversationId: conversation.id, timer, unread: new Set([id]), read: false, answers: [], screen }
   }
   target.proc.stdin.write(`${JSON.stringify({ type: 'user', uuid: id, message: { role: 'user', content } })}\n`)
   target.proc.stdin.flush()
@@ -986,3 +1021,4 @@ Bun.serve({
 void generateTTS('Ready.').then(url => log(`voice: ${url ? 'local voice ready' : 'not running, the phone will use its own voice'}`))
 for (const conversation of store.conversations) for (const checkIn of conversation.checkIns ?? []) armCheckIn(conversation, checkIn)
 log(`listening on http://0.0.0.0:${PORT}`)
+log(`filter: ${FILTER_ENABLED ? `on (${FILTER_MODEL}, drop at >= ${FILTER_THRESHOLD}${process.env.VISIONCLAUDE_FILTER_API_KEY || process.env.ANTHROPIC_API_KEY ? '' : ', but no API key: everything passes'})` : 'off'}`)

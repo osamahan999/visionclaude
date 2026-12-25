@@ -13,6 +13,8 @@ struct ClaudeReply {
     let kind: Kind
     /// Already in the message list, so it only needs to be spoken.
     let isStored: Bool
+    /// Server id, so a later "cancel" can stop it.
+    var id: String? = nil
 }
 
 /// Bridges the iOS app to either:
@@ -36,6 +38,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     var onDisconnect: (() -> Void)?
     var onCaptureRequest: ((String) -> Void)?        // (capture id)
     var onConversation: ((String, String) -> Void)?  // (id, title)
+    var onCancel: ((String) -> Void)?                // (reply id) the server's filter withdrew it
 
     private var webSocket: URLSessionWebSocketTask?
     private var urlSession: URLSession?
@@ -157,7 +160,8 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                 let kind: ClaudeReply.Kind = type == "interim" ? .interim
                     : json["background"] as? Bool == true ? .background : .answer
                 self.onReply?(ClaudeReply(text: replyText, audioURL: fullAudioUrl, kind: kind,
-                                          isStored: json["stored"] as? Bool ?? false))
+                                          isStored: json["stored"] as? Bool ?? false,
+                                          id: json["id"] as? String))
 
             case "capture":
                 if let captureId = json["id"] as? String {
@@ -168,6 +172,9 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                 if let conversationId = json["id"] as? String {
                     self.onConversation?(conversationId, json["title"] as? String ?? "")
                 }
+
+            case "cancel":
+                if let replyId = json["id"] as? String { self.onCancel?(replyId) }
 
             case "thinking":
                 let thinkText = json["text"] as? String ?? ""
