@@ -50,6 +50,8 @@ class SessionViewModel: ObservableObject {
     @Published var conversations: [ConversationSummary] = []
     @Published var currentConversationId: String?
     @Published var currentConversationTitle: String = ""
+    /// Talking to the private model on the server instead of Claude.
+    @Published private(set) var isPrivate = PrivateMode.isOn
 
     // QR/Barcode toast
     @Published var codeToastMessage: String?
@@ -488,6 +490,10 @@ class SessionViewModel: ObservableObject {
         // Talking again before the reply adds to the message Claude is already working on
         let isAddition = isProcessing
         guard !isAddition || bridge.mode == .channel else { return }
+        if PrivateMode.isOn, bridge.mode != .channel {
+            errorMessage = "Private mode needs the home server. Nothing was sent."
+            return
+        }
         isProcessing = true
 
         if isAddition, let index = transcript.lastIndex(where: { $0.role == .user }) {
@@ -507,7 +513,6 @@ class SessionViewModel: ObservableObject {
             bridge.sendMessage(text: text, source: source, mode: mode, lastReplyUnheard: lastReplyUnheard)
             lastReplyUnheard = false
             keepListening()
-            print("[Session] Sent to channel: \"\(text)\" [mode: \(modeManager.activeMode.name)]")
             // Reply comes back via onReply callback — don't set isProcessing = false here
 
         } else {
@@ -560,10 +565,23 @@ class SessionViewModel: ObservableObject {
 
     // MARK: - Conversations
 
-    private func apply(_ response: ConversationListResponse) {
+    private func apply(_ response: ConversationListResponse, leavingPrivate: Bool = false) {
+        let serverIsPrivate = response.conversations.first { $0.id == response.current }?.local == true
+        if PrivateMode.isOn && !serverIsPrivate && !leavingPrivate {
+            // Only the switch turns private mode off, so bring the server along instead
+            Task { await setPrivate(true) }
+            return
+        }
         conversations = response.conversations
         currentConversationId = response.current
-        currentConversationTitle = response.conversations.first { $0.id == response.current }?.title ?? ""
+        let current = response.conversations.first { $0.id == response.current }
+        currentConversationTitle = current?.title ?? ""
+        let nowPrivate = current?.local == true
+        if nowPrivate != PrivateMode.isOn {
+            speechManager.stopListening() // half a sentence must not go to the other model
+            PrivateMode.isOn = nowPrivate
+        }
+        isPrivate = nowPrivate
         if let messages = response.messages {
             transcript = messages.map { message in
                 switch message.role {
@@ -581,6 +599,8 @@ class SessionViewModel: ObservableObject {
     private func leaveCurrentExchange() {
         speechQueue.removeAll()
         speechManager.stopSpeaking()
+        speechManager.stopListening() // it opens again by itself, without what was half said
+        currentTranscription = ""
         isProcessing = false
         errorMessage = nil
         if isConnected && state != .listening {
@@ -614,6 +634,17 @@ class SessionViewModel: ObservableObject {
             apply(try await bridge.selectConversation(id: id))
         } catch {
             errorMessage = "Could not open that conversation"
+        }
+    }
+
+    func setPrivate(_ on: Bool) async {
+        leaveCurrentExchange()
+        if on { PrivateMode.isOn = true } // from this moment, whatever the server answers
+        do {
+            apply(try await bridge.setPrivate(on), leavingPrivate: !on)
+        } catch {
+            isPrivate = PrivateMode.isOn
+            errorMessage = on ? "Private mode could not start on the server. Nothing you say is sent." : "Could not leave private mode"
         }
     }
 

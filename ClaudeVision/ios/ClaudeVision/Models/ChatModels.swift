@@ -31,6 +31,7 @@ struct ConversationSummary: Identifiable, Decodable, Equatable {
     let updatedAt: String
     let count: Int
     let remote: Bool?
+    let local: Bool?
 }
 
 struct ConversationMessage: Decodable {

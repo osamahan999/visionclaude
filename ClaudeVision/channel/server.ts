@@ -14,6 +14,7 @@ import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 import { music, type MusicRequest } from './spotify'
+import { localReply, loadLocalModel, LOCAL_MODEL } from './local'
 import { classify, warmUp, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -23,6 +24,7 @@ const INBOX_DIR = join(STATE_DIR, 'inbox')
 const OUTBOX_DIR = join(STATE_DIR, 'outbox')
 const WORK_DIR = join(STATE_DIR, 'workspace')
 const STORE_FILE = join(STATE_DIR, 'conversations.json')
+const LOCAL_FILE = join(STATE_DIR, 'local-conversations.json') // private: never logged or given to Claude
 const MCP_DIR = join(STATE_DIR, 'mcp')
 const CLAUDE_BIN = process.env.VISIONCLAUDE_CLAUDE ?? 'claude'
 const MODEL = process.env.VISIONCLAUDE_MODEL ?? ''
@@ -122,32 +124,46 @@ type Conversation = {
   reportEvery?: number // seconds between progress lines in updates mode
   checkIns?: CheckIn[] // timers Claude set, kept so a restart does not lose them
   work?: Work[] // what Claude handed to subagents and other sessions
+  local?: boolean // private, with the model on this machine; Claude never gets it
 }
 type ReportMode = 'updates' | 'hands_off'
 type CheckIn = { id: string; at: number; about: string }
 type Work = { ts: string; kind: 'subagent' | 'session'; who: string; what: string }
-type Store = { current: string; conversations: Conversation[] }
+type Store = { current: string; local?: boolean; conversations: Conversation[] }
 
-function newConversation(): Conversation {
+function newConversation(local = false): Conversation {
   const now = new Date().toISOString()
-  return { id: crypto.randomUUID(), title: 'New conversation', createdAt: now, updatedAt: now, started: false, messages: [] }
+  return { id: crypto.randomUUID(), title: 'New conversation', createdAt: now, updatedAt: now, started: false, messages: [], ...(local ? { local } : {}) }
+}
+
+function readConversations<T>(file: string): T | undefined {
+  try { return JSON.parse(readFileSync(file, 'utf8')) as T } catch { return undefined }
 }
 
 function loadStore(): Store {
-  try {
-    const parsed = JSON.parse(readFileSync(STORE_FILE, 'utf8')) as Store
-    if (parsed.conversations?.length && parsed.conversations.some(c => c.id === parsed.current)) return parsed
-  } catch {}
-  const first = newConversation()
-  return { current: first.id, conversations: [first] }
+  const saved = readConversations<Store>(STORE_FILE)
+  const conversations = [
+    ...(saved?.conversations ?? []).filter(c => !c.local),
+    ...(readConversations<Conversation[]>(LOCAL_FILE) ?? []).map(c => ({ ...c, local: true })),
+  ]
+  const current = conversations.find(c => c.id === saved?.current)
+  if (current) return { current: current.id, conversations }
+  // Never fall back from a private conversation to Claude
+  const first = newConversation(saved?.local)
+  return { current: first.id, conversations: [...conversations, first] }
 }
 
 const store = loadStore()
 
+function writePrivately(file: string, value: unknown) {
+  writeFileSync(`${file}.tmp`, JSON.stringify(value), { mode: 0o600 })
+  renameSync(`${file}.tmp`, file)
+}
+
 function saveStore() {
-  const tmp = `${STORE_FILE}.tmp`
-  writeFileSync(tmp, JSON.stringify(store))
-  renameSync(tmp, STORE_FILE)
+  const local = store.conversations.filter(c => c.local)
+  if (local.length || existsSync(LOCAL_FILE)) writePrivately(LOCAL_FILE, local)
+  writePrivately(STORE_FILE, { current: store.current, local: !!currentConversation()?.local, conversations: store.conversations.filter(c => !c.local) })
 }
 
 function currentConversation(): Conversation {
@@ -159,7 +175,7 @@ function conversationList() {
     current: store.current,
     conversations: [...store.conversations]
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-      .map(c => ({ id: c.id, title: c.title, updatedAt: c.updatedAt, count: c.messages.length, remote: isRemote(c.id) })),
+      .map(c => ({ id: c.id, title: c.title, updatedAt: c.updatedAt, count: c.messages.length, remote: !c.local && isRemote(c.id), local: !!c.local })),
   }
 }
 
@@ -246,7 +262,7 @@ function speakAnswer(conversation: Conversation, text: string, background: boole
     if (conversation.id === store.current) {
       speakUnheard() // the phone may have come back in the meantime
     } else {
-      speak({ type: 'reply', text: `There is an answer for you in the conversation "${conversation.title}".`, conversation: store.current, background: true, stored: true })
+      speak({ type: 'reply', text: conversation.local ? 'There is an answer for you in a private conversation.' : `There is an answer for you in the conversation "${conversation.title}".`, conversation: store.current, background: true, stored: true })
     }
   }, screen)
 }
@@ -288,20 +304,48 @@ function speakUnheard() {
 }
 
 // ── Photos on request ───────────────────────────────────────────────────────
-const pendingPhotos = new Map<string, (path: string | undefined) => void>()
+type PhotoRequest = { isPrivate: boolean; resolve: (path: string | undefined) => void }
+const pendingPhotos = new Map<string, PhotoRequest>()
 
-function requestPhoto(): Promise<string | undefined> {
-  if (clients.size === 0) return Promise.resolve(undefined)
+// The latest photo of a private conversation. It exists only here in memory: it goes when the next
+// one is taken, when the conversation is left or deleted, after a few minutes, or on a restart.
+const PRIVATE_PHOTO_MS = Number(process.env.VISIONCLAUDE_PRIVATE_PHOTO_MS) || 10 * 60_000
+let privatePhoto: { conversationId: string; message: StoredMessage; bytes: Buffer; timer: ReturnType<typeof setTimeout> } | undefined
+
+function forgetPrivatePhoto() {
+  if (!privatePhoto) return
+  clearTimeout(privatePhoto.timer)
+  privatePhoto.bytes.fill(0)
+  privatePhoto = undefined
+}
+
+function holdPrivatePhoto(conversation: Conversation, bytes: Buffer) {
+  forgetPrivatePhoto()
+  remember(conversation, 'photo', '') // only that there was a photo
+  privatePhoto = { conversationId: conversation.id, message: conversation.messages.at(-1)!, bytes, timer: setTimeout(forgetPrivatePhoto, PRIVATE_PHOTO_MS) }
+}
+
+async function lookPrivately(conversation: Conversation): Promise<Buffer | undefined> {
+  if (conversation.id !== store.current) return undefined
+  return await requestPhoto(true) && privatePhoto?.conversationId === conversation.id ? privatePhoto.bytes : undefined
+}
+
+function requestPhoto(isPrivate = false): Promise<string | undefined> {
+  // A Claude job in the background must not look while the user is in a private conversation
+  if (clients.size === 0 || !!currentConversation().local !== isPrivate) return Promise.resolve(undefined)
   const id = nextId()
   return new Promise(resolve => {
     const timer = setTimeout(() => {
       pendingPhotos.delete(id)
       resolve(undefined)
     }, PHOTO_TIMEOUT_MS)
-    pendingPhotos.set(id, path => {
-      clearTimeout(timer)
-      pendingPhotos.delete(id)
-      resolve(path)
+    pendingPhotos.set(id, {
+      isPrivate,
+      resolve: path => {
+        clearTimeout(timer)
+        pendingPhotos.delete(id)
+        resolve(path)
+      },
     })
     broadcast({ type: 'capture', id })
   })
@@ -318,6 +362,7 @@ function isRemote(id: string): boolean {
 }
 
 async function handOff(conversation: Conversation): Promise<string | undefined> {
+  if (conversation.local) return 'A private conversation cannot be opened in Claude.'
   if (!conversation.started) return 'Say something in this conversation first.'
   if (isRemote(conversation.id)) return undefined
   const old = sessions.get(conversation.id)
@@ -336,6 +381,7 @@ async function handOff(conversation: Conversation): Promise<string | undefined> 
     '--remote-control', `Glasses: ${conversation.title.replace(/[^\w .,!?'-]/g, '').slice(0, 40)}`,
     '--mcp-config', mcpConfigFor(conversation.id), '--strict-mcp-config',
     '--allowedTools', GLASSES_TOOLS,
+    '--disallowedTools', `Read(/${LOCAL_FILE}*)`, // private conversations are not Claude's to read
     ...(REMOTE_SETTING_SOURCES ? ['--setting-sources', REMOTE_SETTING_SOURCES] : []),
     ...(MODEL ? ['--model', MODEL] : []),
     ...(EFFORT ? ['--effort', EFFORT] : []),
@@ -429,7 +475,7 @@ function reportModeNote(conversation: Conversation) {
 /** Send Claude a message that is not from the user. Its answer is spoken as background news, unless it is SKIP. */
 function sendTimerMessage(conversationId: string, text: string, attempt = 0) {
   const conversation = store.conversations.find(c => c.id === conversationId)
-  if (!conversation || isRemote(conversationId)) return
+  if (!conversation || conversation.local || isRemote(conversationId)) return
   const target = sessions.get(conversationId) ?? startSession(conversation)
   if (target.turn && attempt < 30) {
     setTimeout(() => sendTimerMessage(conversationId, text, attempt + 1), 10_000) // the user comes first
@@ -646,6 +692,7 @@ async function readSession(target: Session) {
 }
 
 function startSession(conversation: Conversation): Session {
+  if (conversation.local) throw new Error('a private conversation never goes to Claude')
   const args = [
     CLAUDE_BIN, '-p',
     '--input-format', 'stream-json',
@@ -657,6 +704,7 @@ function startSession(conversation: Conversation): Session {
     '--permission-mode', PERMISSION_MODE,
     '--add-dir', homedir(), // the user asks for work anywhere in their home folder
     '--allowedTools', GLASSES_TOOLS,
+    '--disallowedTools', `Read(/${LOCAL_FILE}*)`, // private conversations are not Claude's to read
     '--append-system-prompt', SYSTEM_PROMPT,
     ...(MODEL ? ['--model', MODEL] : []),
     ...(EFFORT ? ['--effort', EFFORT] : []),
@@ -680,7 +728,7 @@ function stopSession(old: Session) {
 function ensureSession(): Session | undefined {
   const conversation = currentConversation()
   stopIdleSessions()
-  if (isRemote(conversation.id)) return undefined
+  if (conversation.local || isRemote(conversation.id)) return undefined
   return sessions.get(conversation.id) ?? startSession(conversation)
 }
 
@@ -688,17 +736,61 @@ function selectConversation(id: string): Conversation | undefined {
   const conversation = store.conversations.find(c => c.id === id)
   if (!conversation) return undefined
   if (store.current !== id) {
+    forgetPrivatePhoto()
     store.current = id
     saveStore()
     ensureSession()
+    if (conversation.local) loadLocalModel()
   }
   broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
   speakUnheard()
   return conversation
 }
 
+// ── Private conversations ───────────────────────────────────────────────────
+const localRequests = new Map<string, AbortController>()
+
+async function deliverLocally(conversation: Conversation, text: string) {
+  if (!text.trim()) return
+  // Talking again before the answer: start over with both messages
+  localRequests.get(conversation.id)?.abort()
+  const request = new AbortController()
+  localRequests.set(conversation.id, request)
+  remember(conversation, 'user', text.trim())
+  broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
+  broadcast({ type: 'thinking', conversation: conversation.id })
+  const started = Date.now()
+  let answer: string
+  try {
+    const history = conversation.messages.map(m => m.role === 'photo'
+      ? { role: 'user' as const, content: '', photo: privatePhoto?.message === m ? privatePhoto.bytes : 'gone' as const }
+      : { role: m.role, content: m.text })
+    answer = await localReply(history, () => lookPrivately(conversation), request.signal)
+    if (request.signal.aborted) return
+    if (answer) remember(conversation, 'assistant', answer)
+    log(`private: ${answer ? 'answered' : 'empty answer'} in ${Date.now() - started}ms`)
+  } catch (error) {
+    if (request.signal.aborted) return
+    log(`private: no answer (${error instanceof Error ? error.name : 'error'})`)
+    answer = ''
+  } finally {
+    if (localRequests.get(conversation.id) === request) localRequests.delete(conversation.id)
+  }
+  if (store.conversations.includes(conversation)) speakAnswer(conversation, answer || 'Sorry, the local model did not answer. Try again.', false)
+}
+
+/** Switch between Claude and the private model: the last conversation of that kind, or a new one. */
+function switchLocal(on: boolean): Conversation {
+  if (!!currentConversation().local === on) return currentConversation()
+  let next = store.conversations.filter(c => !!c.local === on).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+  if (!next) store.conversations.push(next = newConversation(on))
+  log(`private mode ${on ? `on (${LOCAL_MODEL})` : 'off'}`)
+  return selectConversation(next.id)!
+}
+
 function deliver(text: string, mode: string | undefined, imagePath?: string, lastReplyUnheard = false) {
   const conversation = currentConversation()
+  if (conversation.local) return void deliverLocally(conversation, text)
   const target = ensureSession()
   if (!target) {
     const notice = 'This conversation is open in Remote Control. Take it back from the conversation list to talk to it here.'
@@ -765,7 +857,11 @@ function splitLegacyText(raw: string): { text: string; mode?: string } {
   return { text: match[3], mode: `${match[1]}. ${match[2]}` }
 }
 
-function saveImage(bytes: Buffer, label: string): string {
+function saveImage(bytes: Buffer, label: string): string | undefined {
+  if (currentConversation().local) {
+    holdPrivatePhoto(currentConversation(), bytes) // never on disk
+    return undefined
+  }
   const path = join(INBOX_DIR, `${Date.now()}-${label}.jpg`)
   writeFileSync(path, bytes)
   return path
@@ -807,7 +903,7 @@ Bun.serve({
         tts: ttsAvailable,
         auth: 'required',
         model: modelName || 'default',
-        conversation: conversation.title,
+        conversation: conversation.local ? 'private' : conversation.title, // anyone on the network can read this page
       })
     }
 
@@ -895,11 +991,18 @@ Bun.serve({
     // The phone answers a capture request.
     if (path === '/photo' && req.method === 'POST') {
       const id = url.searchParams.get('id') ?? ''
-      const resolve = pendingPhotos.get(id)
       const bytes = Buffer.from(await req.arrayBuffer())
-      if (!resolve) return Response.json({ error: 'not waiting for this photo' }, { status: 410 })
-      if (bytes.length === 0) {
+      const request = pendingPhotos.get(id)
+      if (!request) return Response.json({ error: 'not waiting for this photo' }, { status: 410 })
+      const { isPrivate, resolve } = request
+      // Taken for one side of the private switch, arrived on the other: throw it away
+      if (bytes.length === 0 || isPrivate !== !!currentConversation().local) {
         resolve(undefined)
+        return new Response(null, { status: 204 })
+      }
+      if (isPrivate) {
+        holdPrivatePhoto(currentConversation(), bytes)
+        resolve('in memory')
         return new Response(null, { status: 204 })
       }
       const saved = saveImage(bytes, 'look')
@@ -920,12 +1023,13 @@ Bun.serve({
     }
 
     if (path === '/conversations' && req.method === 'GET') {
-      return Response.json(conversationList())
+      return Response.json(conversationList(), { headers: { 'cache-control': 'no-store' } })
     }
 
     if (path === '/conversations' && req.method === 'POST') {
-      const existingEmpty = store.conversations.find(c => !c.started && c.messages.length === 0)
-      const conversation = existingEmpty ?? newConversation()
+      const local = !!currentConversation().local
+      const existingEmpty = store.conversations.find(c => !!c.local === local && !c.started && c.messages.length === 0)
+      const conversation = existingEmpty ?? newConversation(local)
       if (!existingEmpty) store.conversations.push(conversation)
       conversation.updatedAt = new Date().toISOString()
       saveStore()
@@ -937,6 +1041,12 @@ Bun.serve({
       const body = await req.json() as { id?: string }
       const conversation = selectConversation(body.id ?? '')
       if (!conversation) return Response.json({ error: 'no such conversation' }, { status: 404 })
+      return Response.json({ ...conversationList(), messages: conversation.messages })
+    }
+
+    if (path === '/conversations/local' && req.method === 'POST') {
+      const body = await req.json() as { on?: string | boolean }
+      const conversation = switchLocal(body.on === true || body.on === 'true')
       return Response.json({ ...conversationList(), messages: conversation.messages })
     }
 
@@ -958,11 +1068,14 @@ Bun.serve({
       const index = store.conversations.findIndex(c => c.id === body.id)
       if (index < 0) return Response.json({ error: 'no such conversation' }, { status: 404 })
       const [deleted] = store.conversations.splice(index, 1)
+      localRequests.get(deleted.id)?.abort()
+      if (privatePhoto?.conversationId === deleted.id) forgetPrivatePhoto()
       const open = sessions.get(deleted.id)
       if (open) stopSession(open)
-      if (store.conversations.length === 0) store.conversations.push(newConversation())
       if (!store.conversations.some(c => c.id === store.current)) {
-        const latest = [...store.conversations].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+        // Stay with the same model, so nothing private goes to Claude by accident
+        let latest = store.conversations.filter(c => !!c.local === !!deleted.local).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
+        if (!latest) store.conversations.push(latest = newConversation(deleted.local))
         store.current = latest.id
       }
       saveStore()
@@ -1007,12 +1120,14 @@ Bun.serve({
     },
     message: (_, raw) => {
       try {
-        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string; unheard?: boolean }
+        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string; unheard?: boolean; private?: boolean }
+        // Said in private mode, but the switch is off here: drop it, Claude must not get it
+        if (msg.private && !currentConversation().local) return log('private message dropped: private mode is off')
         const image = msg.image ? saveImage(Buffer.from(msg.image, 'base64'), 'ws') : undefined
         const { text, mode } = splitLegacyText(msg.text?.trim() ?? '')
         if (text || image) deliver(text, msg.mode || mode, image, msg.unheard)
       } catch (e) {
-        log(`bad message from phone: ${e}`)
+        log(`bad message from phone: ${e instanceof Error ? e.name : 'error'}`)
       }
     },
   },

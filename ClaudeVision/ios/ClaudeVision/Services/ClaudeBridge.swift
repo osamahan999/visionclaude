@@ -156,7 +156,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
                 } else {
                     fullAudioUrl = nil
                 }
-                print("[Bridge] Reply: \(replyText.prefix(80))...")
+                print("[Bridge] Reply: \(replyText.count) characters")
                 let kind: ClaudeReply.Kind = type == "interim" ? .interim
                     : json["background"] as? Bool == true ? .background : .answer
                 self.onReply?(ClaudeReply(text: replyText, audioURL: fullAudioUrl, kind: kind,
@@ -191,6 +191,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     /// Send text + optional image via WebSocket (channel mode)
     func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil, lastReplyUnheard: Bool = false) {
         guard mode == .channel else {
+            if PrivateMode.isOn { return }
             // Fallback to REST
             Task { try? await chatREST(text: text, images: image.map { [$0] } ?? []) }
             return
@@ -211,6 +212,9 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
         if lastReplyUnheard {
             payload["unheard"] = true
         }
+        if PrivateMode.isOn {
+            payload["private"] = true // the server drops it if it is not in private mode itself
+        }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
               let jsonString = String(data: jsonData, encoding: .utf8) else { return }
@@ -221,7 +225,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
             }
         }
 
-        print("[Bridge] Sent: \"\(text.prefix(60))\" source=\(source) image=\(image != nil)")
+        print("[Bridge] Sent: \(text.count) characters source=\(source) image=\(image != nil)")
     }
 
     /// Upload image via HTTP multipart (for large images, avoids base64 bloat over WS)
@@ -334,6 +338,11 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
 
     func selectConversation(id: String) async throws -> ConversationListResponse {
         try await conversationCall("/conversations/select", body: ["id": id])
+    }
+
+    /// Switch to the private model on the server (on) or back to Claude (off).
+    func setPrivate(_ on: Bool) async throws -> ConversationListResponse {
+        try await conversationCall("/conversations/local", body: ["on": on ? "true" : "false"])
     }
 
     /// Hand a conversation to Remote Control (on) or take it back for the glasses (off).

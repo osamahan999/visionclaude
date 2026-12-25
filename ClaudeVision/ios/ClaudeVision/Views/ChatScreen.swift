@@ -112,6 +112,11 @@ struct ContentView: View {
                     Circle()
                         .fill(viewModel.isConnected ? Color.green : Color.red)
                         .frame(width: 6, height: 6)
+                    if viewModel.isPrivate {
+                        Label("Private", systemImage: "lock.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color.green)
+                    }
                     Text(statusLine)
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.secondary)

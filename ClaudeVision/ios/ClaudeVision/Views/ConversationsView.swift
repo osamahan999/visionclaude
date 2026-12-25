@@ -9,6 +9,18 @@ struct ConversationsView: View {
         NavigationStack {
             List {
                 Section {
+                    Toggle(isOn: Binding(
+                        get: { viewModel.isPrivate },
+                        set: { on in Task { await viewModel.setPrivate(on) } }
+                    )) {
+                        Label("Private (local model)", systemImage: "lock.fill")
+                    }
+                    .tint(.green)
+                } footer: {
+                    Text("Talk to the model on your home server instead of Claude. Your speech is recognized on this iPhone, and your words and photos stay on your home network.")
+                }
+
+                Section {
                     Button {
                         Task {
                             await viewModel.startNewConversation()
@@ -20,7 +32,7 @@ struct ConversationsView: View {
                 }
 
                 Section("Conversations") {
-                    ForEach(viewModel.conversations) { conversation in
+                    ForEach(viewModel.conversations.filter { ($0.local == true) == viewModel.isPrivate }) { conversation in
                         Button {
                             Task {
                                 await viewModel.selectConversation(conversation.id)
@@ -44,7 +56,7 @@ struct ConversationsView: View {
                         }
                         .foregroundStyle(.primary)
                         .swipeActions(edge: .leading) {
-                            Button {
+                            if conversation.local != true { Button {
                                 Task { await viewModel.setRemote(conversation.id, on: conversation.remote != true) }
                             } label: {
                                 if conversation.remote == true {
@@ -53,10 +65,10 @@ struct ConversationsView: View {
                                     Label("Remote Control", systemImage: "desktopcomputer")
                                 }
                             }
-                            .tint(.orange)
+                            .tint(.orange) }
                         }
                         .contextMenu {
-                            Button {
+                            if conversation.local != true { Button {
                                 Task { await viewModel.setRemote(conversation.id, on: conversation.remote != true) }
                             } label: {
                                 if conversation.remote == true {
@@ -64,7 +76,7 @@ struct ConversationsView: View {
                                 } else {
                                     Label("Open in Remote Control", systemImage: "desktopcomputer")
                                 }
-                            }
+                            } }
                         }
                         .swipeActions {
                             Button(role: .destructive) {

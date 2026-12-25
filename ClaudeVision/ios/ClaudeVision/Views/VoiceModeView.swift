@@ -14,6 +14,11 @@ struct VoiceModeView: View {
                 HStack(alignment: .top) {
                     cameraThumbnail
                     Spacer()
+                    if viewModel.isPrivate {
+                        Image(systemName: "lock.fill")
+                            .font(.system(size: 13))
+                            .foregroundStyle(Color.green)
+                    }
                     Text(viewModel.currentConversationTitle.isEmpty ? "New conversation" : viewModel.currentConversationTitle)
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(Theme.secondary)

@@ -161,7 +161,7 @@ struct ChatPhoto: View {
                 if image != nil { isEnlarged = true }
             }
 
-            Label("Claude looked", systemImage: "eye")
+            Label(message.imageData == nil && message.imagePath == nil ? "Photo not kept" : "Looked", systemImage: "eye")
                 .font(.system(size: 12))
                 .foregroundStyle(Theme.secondary)
         }
