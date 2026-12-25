@@ -9,7 +9,7 @@
  * spoken with a local voice (tts_server.py) when it is running.
  */
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'fs'
+import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, readdirSync, statSync } from 'fs'
 import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
@@ -21,7 +21,7 @@ const INBOX_DIR = join(STATE_DIR, 'inbox')
 const OUTBOX_DIR = join(STATE_DIR, 'outbox')
 const WORK_DIR = join(STATE_DIR, 'workspace')
 const STORE_FILE = join(STATE_DIR, 'conversations.json')
-const MCP_CONFIG_FILE = join(STATE_DIR, 'mcp.json')
+const MCP_DIR = join(STATE_DIR, 'mcp')
 const CLAUDE_BIN = process.env.VISIONCLAUDE_CLAUDE ?? 'claude'
 const MODEL = process.env.VISIONCLAUDE_MODEL ?? ''
 const EFFORT = process.env.VISIONCLAUDE_EFFORT ?? '' // low, medium, high, xhigh or max
@@ -29,20 +29,28 @@ const TTS_URL = process.env.VISIONCLAUDE_TTS_URL ?? 'http://127.0.0.1:18791/tts'
 const PERMISSION_MODE = process.env.VISIONCLAUDE_PERMISSION_MODE ?? 'auto'
 const SESSION_DIR = process.env.VISIONCLAUDE_CWD ?? join(homedir(), 'visionclaude-session')
 const REMOTE_SETTING_SOURCES = process.env.VISIONCLAUDE_REMOTE_SETTING_SOURCES ?? ''
+const GLASSES_TOOLS = 'mcp__glasses__look,mcp__glasses__check_back,mcp__glasses__set_report_mode,mcp__glasses__my_work'
+const DEFAULT_UPDATE_SECONDS = 45
 const REPLY_TIMEOUT_MS = 900_000
 const PHOTO_TIMEOUT_MS = 12_000
 const KEPT_MESSAGES = 60
 
-for (const dir of [STATE_DIR, INBOX_DIR, OUTBOX_DIR, WORK_DIR, SESSION_DIR]) mkdirSync(dir, { recursive: true })
+for (const dir of [STATE_DIR, INBOX_DIR, OUTBOX_DIR, WORK_DIR, MCP_DIR, SESSION_DIR]) mkdirSync(dir, { recursive: true })
 
 const SYSTEM_PROMPT = [
   'You are the voice assistant in the user\'s Meta Ray-Ban glasses.',
   'Everything you write is spoken aloud. Answer in one to three short plain sentences unless asked for detail. No markdown, lists, headings or emoji.',
   'You cannot see anything unless you call the look tool, which takes one photo from the glasses camera.',
   'Call look only when the user asks you to look at, see, read, identify or check something in front of them. Never call it otherwise; when a question does not need the camera, just answer.',
-  'You are running on the user\'s home server and can run commands and read or change files there when asked. Do the work, then say briefly what happened; never read out long output, code or paths unless asked.',
-  'Never leave the user in silence. Before your first tool call (other than look), write one short spoken line such as "Okay, I am looking into that." Write another only when you have real news, never one per step, and do not repeat those lines in your final answer.',
-  'Do quick things yourself. When a job will take more than about half a minute, start it in a background subagent, tell it everything it needs from this conversation, say you are on it and end your turn, so the user can keep talking to you. When it reports back, say what it found in one to three sentences, starting with which job it was.',
+  'You are the user\'s assistant on their home server. Your job is to talk with them and to direct work, not to do the work, so that you are always free to answer. Never read out long output, code or paths unless asked.',
+  'Answer yourself only what you already know or can get with look or one quick lookup of a few seconds. Hand everything else to a worker, including anything that changes files, builds, searches widely or needs several steps.',
+  'Choosing the worker: if a running Claude session on this machine already owns that project or topic (ListAgents shows them), send it the request with SendMessage. Otherwise start a background subagent and tell it everything it needs from this conversation. Then say in one short line who is on it and end your turn.',
+  'Every time you hand work off, call check_back with a sensible number of seconds, so that you look in on it without being asked. When a check-in fires, look at how that work is going (the subagent\'s progress, or what the other session has said or done), and call check_back again if it is still running.',
+  'Report modes, set with set_report_mode when the user asks for one in any wording: in "updates" you are asked for a progress line every so often while work runs, and you say in one sentence what the worker is doing or has found. In "hands_off" you stay quiet until the work is finished, has failed or needs the user. Each timer message tells you the current mode.',
+  'When a timer message arrives and there is nothing to say under the current mode, answer with only the word SKIP. It is not spoken.',
+  'my_work lists everything you handed off, in this and your other conversations, with the latest steps of each subagent. Use it when the user asks what is running or what became of something, and after a restart. A restart of this server ends your subagents: if my_work shows one that never finished, check what it left behind and start it again if needed. To see how another session is doing, read the end of its transcript under ~/.claude/projects or ask it with SendMessage.',
+  'When work finishes, say what happened in one to three sentences, starting with which job it was.',
+  'Never leave the user in silence after they speak: before your first tool call (other than look), write one short spoken line such as "Okay, on it." Do not repeat such lines in your final answer.',
   'The user\'s words come from speech recognition and may be slightly garbled; answer the likely meaning.',
 ].join('\n')
 
@@ -77,19 +85,24 @@ function unauthorized(): Response {
   )
 }
 
-writeFileSync(
-  MCP_CONFIG_FILE,
-  JSON.stringify({
-    mcpServers: {
-      glasses: {
-        command: process.execPath,
-        args: ['run', join(import.meta.dir, 'look-mcp.ts')],
-        env: { VISIONCLAUDE_PORT: String(PORT), VISIONCLAUDE_TOKEN: CHANNEL_TOKEN },
+/** The glasses tools for one conversation: look, check_back and set_report_mode. */
+function mcpConfigFor(conversationId: string): string {
+  const file = join(MCP_DIR, `${conversationId}.json`)
+  writeFileSync(
+    file,
+    JSON.stringify({
+      mcpServers: {
+        glasses: {
+          command: process.execPath,
+          args: ['run', join(import.meta.dir, 'look-mcp.ts')],
+          env: { VISIONCLAUDE_PORT: String(PORT), VISIONCLAUDE_TOKEN: CHANNEL_TOKEN, VISIONCLAUDE_CONVERSATION: conversationId },
+        },
       },
-    },
-  }),
-  { mode: 0o600 },
-)
+    }),
+    { mode: 0o600 },
+  )
+  return file
+}
 
 // ── Conversations ───────────────────────────────────────────────────────────
 type StoredMessage = { role: 'user' | 'assistant' | 'photo'; text: string; ts: string; image?: string }
@@ -101,7 +114,14 @@ type Conversation = {
   started: boolean
   messages: StoredMessage[]
   unheard?: string[] // answers that came while the phone was away or on another conversation
+  reportMode?: ReportMode // how much Claude says while work runs; hands_off when unset
+  reportEvery?: number // seconds between progress lines in updates mode
+  checkIns?: CheckIn[] // timers Claude set, kept so a restart does not lose them
+  work?: Work[] // what Claude handed to subagents and other sessions
 }
+type ReportMode = 'updates' | 'hands_off'
+type CheckIn = { id: string; at: number; about: string }
+type Work = { ts: string; kind: 'subagent' | 'session'; who: string; what: string }
 type Store = { current: string; conversations: Conversation[] }
 
 function newConversation(): Conversation {
@@ -279,8 +299,8 @@ async function handOff(conversation: Conversation): Promise<string | undefined> 
     '--permission-mode', PERMISSION_MODE,
     '--add-dir', homedir(),
     '--remote-control', `Glasses: ${conversation.title.replace(/[^\w .,!?'-]/g, '').slice(0, 40)}`,
-    '--mcp-config', MCP_CONFIG_FILE, '--strict-mcp-config',
-    '--allowedTools', 'mcp__glasses__look',
+    '--mcp-config', mcpConfigFor(conversation.id), '--strict-mcp-config',
+    '--allowedTools', GLASSES_TOOLS,
     ...(REMOTE_SETTING_SOURCES ? ['--setting-sources', REMOTE_SETTING_SOURCES] : []),
     ...(MODEL ? ['--model', MODEL] : []),
     ...(EFFORT ? ['--effort', EFFORT] : []),
@@ -344,6 +364,8 @@ type Session = {
   line: string // text written since the last tool call
   backgroundJobs: number
   settling?: ReturnType<typeof setTimeout> // jobs are done, but Claude has yet to report on them
+  timerMessages: number // timer messages Claude has yet to answer
+  lastUpdateAt: number
   stopped: boolean
 }
 
@@ -354,7 +376,117 @@ const SETTLE_MS = 60_000
 
 function isBusy(target: Session) {
   return !!target.turn || target.backgroundJobs > 0 || target.settling !== undefined
+    || target.timerMessages > 0 || pendingCheckIns(target.conversationId) > 0
 }
+
+// ── Timers: check-ins Claude sets, and progress lines in updates mode ────────
+function pendingCheckIns(conversationId: string) {
+  return store.conversations.find(c => c.id === conversationId)?.checkIns?.length ?? 0
+}
+
+function reportModeNote(conversation: Conversation) {
+  return (conversation.reportMode ?? 'hands_off') === 'updates'
+    ? 'Report mode is updates: say in one short sentence what is happening.'
+    : 'Report mode is hands_off: speak only if the work is finished, has failed or needs the user; otherwise answer SKIP.'
+}
+
+/** Send Claude a message that is not from the user. Its answer is spoken as background news, unless it is SKIP. */
+function sendTimerMessage(conversationId: string, text: string, attempt = 0) {
+  const conversation = store.conversations.find(c => c.id === conversationId)
+  if (!conversation || isRemote(conversationId)) return
+  const target = sessions.get(conversationId) ?? startSession(conversation)
+  if (target.turn && attempt < 30) {
+    setTimeout(() => sendTimerMessage(conversationId, text, attempt + 1), 10_000) // the user comes first
+    return
+  }
+  target.timerMessages++
+  target.lastUpdateAt = Date.now()
+  target.proc.stdin.write(`${JSON.stringify({ type: 'user', uuid: crypto.randomUUID(), message: { role: 'user', content: [{ type: 'text', text }] } })}\n`)
+  target.proc.stdin.flush()
+  log(`⏱ ${text.slice(0, 80)}`)
+}
+
+function scheduleCheckIn(conversation: Conversation, seconds: number, about: string) {
+  const checkIn = { id: crypto.randomUUID(), at: Date.now() + seconds * 1000, about }
+  conversation.checkIns = [...(conversation.checkIns ?? []), checkIn]
+  saveStore()
+  armCheckIn(conversation, checkIn)
+}
+
+function armCheckIn(conversation: Conversation, checkIn: CheckIn) {
+  setTimeout(() => {
+    conversation.checkIns = conversation.checkIns?.filter(c => c.id !== checkIn.id)
+    saveStore()
+    sendTimerMessage(conversation.id, `[Check-in timer you set, not the user speaking: ${checkIn.about}. Look at how it is going, and call check_back again if it is still running. ${reportModeNote(conversation)}\n${progressNote(conversation)}]`)
+  }, Math.max(checkIn.at - Date.now(), 5000))
+}
+
+// ── Work Claude handed off ──────────────────────────────────────────────────
+function noteWork(target: Session, tool: string, input: any) {
+  const conversation = store.conversations.find(c => c.id === target.conversationId)
+  if (!conversation || (tool !== 'Agent' && tool !== 'SendMessage')) return
+  conversation.work = [...(conversation.work ?? []), {
+    ts: new Date().toISOString(),
+    kind: tool === 'Agent' ? 'subagent' as const : 'session' as const,
+    who: String((tool === 'Agent' ? input?.description : input?.to) ?? 'unnamed').slice(0, 100),
+    what: String((tool === 'Agent' ? input?.prompt : input?.message) ?? '').slice(0, 300),
+  }].slice(-20)
+  saveStore()
+}
+
+/** What each recent subagent of a conversation last did, read from the end of its transcript. */
+function subagentProgress(conversationId: string, maxAgeMs: number): string[] {
+  const dir = join(homedir(), '.claude', 'projects', SESSION_DIR.replace(/[^a-zA-Z0-9]/g, '-'), conversationId, 'subagents')
+  let files: string[]
+  try { files = readdirSync(dir).filter(f => f.endsWith('.jsonl')) } catch { return [] }
+  const lines: string[] = []
+  for (const file of files) {
+    try {
+      const age = Date.now() - statSync(join(dir, file)).mtimeMs
+      if (age > maxAgeMs) continue
+      let name = file
+      try { name = JSON.parse(readFileSync(join(dir, file.replace('.jsonl', '.meta.json')), 'utf8')).description ?? file } catch {}
+      const steps: string[] = []
+      for (const line of readFileSync(join(dir, file), 'utf8').trim().split('\n').slice(-12)) {
+        for (const block of JSON.parse(line).message?.content ?? []) {
+          if (block.type === 'text' && block.text) steps.push(block.text.slice(0, 200))
+          if (block.type === 'tool_use') steps.push(`${block.name}: ${String(block.input?.description ?? block.input?.command ?? block.input?.file_path ?? '').slice(0, 160)}`)
+        }
+      }
+      lines.push(`- subagent "${name}", last step ${Math.round(age / 1000)}s ago: ${steps.slice(-4).join(' / ') || 'just started'}`)
+    } catch {}
+  }
+  return lines
+}
+
+function progressNote(conversation: Conversation): string {
+  const running = sessions.get(conversation.id)?.backgroundJobs ?? 0
+  const lines = subagentProgress(conversation.id, 3_600_000)
+  return `Background jobs running now: ${running}. Latest steps, as data:\n${lines.join('\n') || '- no recent subagent steps'}`
+}
+
+function workReport(): string {
+  return store.conversations.filter(c => c.work?.length).map(c => [
+    `Conversation "${c.title}"${c.id === store.current ? ' (current)' : ''}:`,
+    ...c.work!.map(w => `- ${w.ts} ${w.kind === 'subagent' ? 'subagent' : 'message to session'} "${w.who}": ${w.what}`),
+    ...(c.checkIns ?? []).map(t => `- check-in in ${Math.max(0, Math.round((t.at - Date.now()) / 1000))}s: ${t.about}`),
+    `Background jobs running now: ${sessions.get(c.id)?.backgroundJobs ?? 0}`,
+    ...subagentProgress(c.id, 86_400_000),
+  ].join('\n')).join('\n\n') || 'You have not handed off any work.'
+}
+
+// In updates mode, ask for a progress line every so often while work is running.
+setInterval(() => {
+  if (clients.size === 0) return
+  for (const target of sessions.values()) {
+    const conversation = store.conversations.find(c => c.id === target.conversationId)
+    if (!conversation || conversation.reportMode !== 'updates' || conversation.id !== store.current) continue
+    const working = target.backgroundJobs > 0 || pendingCheckIns(conversation.id) > 0
+    const every = (conversation.reportEvery ?? DEFAULT_UPDATE_SECONDS) * 1000
+    if (!working || target.turn || target.timerMessages > 0 || Date.now() - target.lastUpdateAt < every) continue
+    sendTimerMessage(conversation.id, `[Update timer, not the user speaking. The user asked for regular updates: say in one short plain sentence what the worker is doing or has found, from the steps below or a quick look. If it is still on the same thing, say so briefly. Answer SKIP only if no work is running.\n${progressNote(conversation)}]`)
+  }
+}, 5000)
 
 function settle(target: Session) {
   clearTimeout(target.settling)
@@ -389,6 +521,8 @@ function finishTurn(target: Session, text: string, failed: boolean) {
 function finishBackground(target: Session, text: string) {
   const conversation = store.conversations.find(c => c.id === target.conversationId)
   if (!conversation) return
+  if (/^\W*skip\W*$/i.test(text)) return
+  target.lastUpdateAt = Date.now()
   remember(conversation, 'assistant', text)
   log(`→ (background) ${text.slice(0, 80)}`)
   speakAnswer(conversation, text, true)
@@ -416,7 +550,10 @@ function handleEvent(target: Session, event: any) {
     if (target.settling) settle(target)
     for (const block of event.message?.content ?? []) {
       if (block.type === 'text') target.line += block.text
-      if (block.type === 'tool_use') sayInterimLine(target)
+      if (block.type === 'tool_use') {
+        sayInterimLine(target)
+        noteWork(target, block.name, block.input)
+      }
     }
   }
   if (event.type !== 'result') return
@@ -431,6 +568,7 @@ function handleEvent(target: Session, event: any) {
   target.settling = undefined
   const turn = target.turn
   if (!turn || (!turn.read && !failed)) {
+    if (target.timerMessages > 0) target.timerMessages--
     if (answer) finishBackground(target, answer)
   } else {
     if (answer) turn.answers.push(answer)
@@ -478,18 +616,18 @@ function startSession(conversation: Conversation): Session {
     '--output-format', 'stream-json',
     '--verbose',
     '--replay-user-messages',
-    '--mcp-config', MCP_CONFIG_FILE,
+    '--mcp-config', mcpConfigFor(conversation.id),
     '--strict-mcp-config',
     '--permission-mode', PERMISSION_MODE,
     '--add-dir', homedir(), // the user asks for work anywhere in their home folder
-    '--allowedTools', 'mcp__glasses__look',
+    '--allowedTools', GLASSES_TOOLS,
     '--append-system-prompt', SYSTEM_PROMPT,
     ...(MODEL ? ['--model', MODEL] : []),
     ...(EFFORT ? ['--effort', EFFORT] : []),
     ...(conversation.started ? ['--resume', conversation.id] : ['--session-id', conversation.id]),
   ]
   const proc = Bun.spawn(args, { cwd: SESSION_DIR, stdin: 'pipe', stdout: 'pipe', stderr: 'inherit' })
-  const started: Session = { conversationId: conversation.id, proc, lastMode: '', line: '', backgroundJobs: 0, stopped: false }
+  const started: Session = { conversationId: conversation.id, proc, lastMode: '', line: '', backgroundJobs: 0, timerMessages: 0, lastUpdateAt: Date.now(), stopped: false }
   sessions.set(conversation.id, started)
   log(`claude session started (${conversation.id.slice(0, 8)}, ${conversation.started ? 'resumed' : 'new'})`)
   void readSession(started)
@@ -602,10 +740,7 @@ function mime(ext: string) {
   return m[ext] ?? 'application/octet-stream'
 }
 
-function isLoopback(req: Request): boolean {
-  const host = req.headers.get('host') ?? ''
-  return host.startsWith('localhost') || host.startsWith('127.0.0.1')
-}
+const LOOPBACK = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
 
 Bun.serve({
   port: PORT,
@@ -614,6 +749,8 @@ Bun.serve({
   async fetch(req, server) {
     const url = new URL(req.url)
     const path = url.pathname
+    // The caller's real address: the Host header can be faked
+    const fromThisMachine = LOOPBACK.has(server.requestIP(req)?.address ?? '')
 
     if (path === '/ws') {
       if (!checkAuth(req)) return unauthorized()
@@ -643,7 +780,7 @@ Bun.serve({
     }
 
     if (path === '/token') {
-      if (!isLoopback(req)) return Response.json({ error: 'token only available from localhost' }, { status: 403 })
+      if (!fromThisMachine) return Response.json({ error: 'token only available from localhost' }, { status: 403 })
       return Response.json({ token: CHANNEL_TOKEN })
     }
 
@@ -671,10 +808,40 @@ Bun.serve({
 
     // The look tool asks for one photo from the phone.
     if (path === '/internal/look' && req.method === 'POST') {
-      if (!isLoopback(req)) return new Response('forbidden', { status: 403 })
+      if (!fromThisMachine) return new Response('forbidden', { status: 403 })
       const photo = await requestPhoto()
       if (!photo) return Response.json({ error: 'no photo arrived from the phone' }, { status: 504 })
       return Response.json({ path: photo })
+    }
+
+    // Claude asks to be woken later to look in on work it handed off.
+    if (path === '/internal/check-back' && req.method === 'POST') {
+      if (!fromThisMachine) return new Response('forbidden', { status: 403 })
+      const body = await req.json() as { conversation?: string; seconds?: number; about?: string }
+      const conversation = store.conversations.find(c => c.id === body.conversation)
+      if (!conversation) return Response.json({ error: 'no such conversation' }, { status: 404 })
+      const seconds = Math.min(Math.max(Number(body.seconds) || 60, 10), 3600)
+      scheduleCheckIn(conversation, seconds, String(body.about ?? 'the work you handed off').slice(0, 300))
+      return Response.json({ ok: true, seconds })
+    }
+
+    if (path === '/internal/work' && req.method === 'POST') {
+      if (!fromThisMachine) return new Response('forbidden', { status: 403 })
+      return Response.json({ report: workReport() })
+    }
+
+    // Claude sets how much it says while work runs.
+    if (path === '/internal/report-mode' && req.method === 'POST') {
+      if (!fromThisMachine) return new Response('forbidden', { status: 403 })
+      const body = await req.json() as { conversation?: string; mode?: string; every_seconds?: number }
+      const conversation = store.conversations.find(c => c.id === body.conversation)
+      if (!conversation) return Response.json({ error: 'no such conversation' }, { status: 404 })
+      if (body.mode !== 'updates' && body.mode !== 'hands_off') return Response.json({ error: 'mode must be updates or hands_off' }, { status: 400 })
+      conversation.reportMode = body.mode
+      if (body.every_seconds) conversation.reportEvery = Math.min(Math.max(Number(body.every_seconds) || DEFAULT_UPDATE_SECONDS, 15), 600)
+      saveStore()
+      log(`report mode: ${body.mode} (${conversation.id.slice(0, 8)})`)
+      return Response.json({ ok: true, mode: conversation.reportMode, every_seconds: conversation.reportEvery ?? DEFAULT_UPDATE_SECONDS })
     }
 
     // The phone answers a capture request.
@@ -804,4 +971,5 @@ Bun.serve({
 })
 
 void generateTTS('Ready.').then(url => log(`voice: ${url ? 'local voice ready' : 'not running, the phone will use its own voice'}`))
+for (const conversation of store.conversations) for (const checkIn of conversation.checkIns ?? []) armCheckIn(conversation, checkIn)
 log(`listening on http://0.0.0.0:${PORT}`)
