@@ -14,7 +14,7 @@ import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 import { music, type MusicRequest } from './spotify'
-import { classify, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
+import { classify, warmUp, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
 const PORT = Number(process.env.VISIONCLAUDE_PORT ?? 18790)
@@ -1021,4 +1021,5 @@ Bun.serve({
 void generateTTS('Ready.').then(url => log(`voice: ${url ? 'local voice ready' : 'not running, the phone will use its own voice'}`))
 for (const conversation of store.conversations) for (const checkIn of conversation.checkIns ?? []) armCheckIn(conversation, checkIn)
 log(`listening on http://0.0.0.0:${PORT}`)
-log(`filter: ${FILTER_ENABLED ? `on (${FILTER_MODEL}, drop at >= ${FILTER_THRESHOLD}${process.env.VISIONCLAUDE_FILTER_API_KEY || process.env.ANTHROPIC_API_KEY ? '' : ', but no API key: everything passes'})` : 'off'}`)
+log(`filter: ${FILTER_ENABLED ? `on (${FILTER_MODEL}, drop at >= ${FILTER_THRESHOLD}})` : 'off'}`)
+warmUp()
