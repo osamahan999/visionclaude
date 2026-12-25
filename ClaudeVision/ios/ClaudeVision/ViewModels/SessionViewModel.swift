@@ -52,6 +52,7 @@ class SessionViewModel: ObservableObject {
     @Published var currentConversationTitle: String = ""
     /// Talking to the private model on the server instead of Claude.
     @Published private(set) var isPrivate = PrivateMode.isOn
+    @Published private(set) var isTakingPhoto = false
 
     // QR/Barcode toast
     @Published var codeToastMessage: String?
@@ -550,6 +551,53 @@ class SessionViewModel: ObservableObject {
     }
 
     // MARK: - Photos on request
+
+    /// Photo button: take one with the glasses (or the phone camera in use) and send it.
+    func takeAndSendPhoto(text: String = "") async {
+        guard isConnected, !isTakingPhoto else { return }
+        isTakingPhoto = true
+        defer { isTakingPhoto = false }
+        let wasPrivate = PrivateMode.isOn
+        guard let photo = await capturePhotoForLook() else {
+            errorMessage = activeFrameSource == .rayBan
+                ? "No photo came from the glasses. Check that they are on and connected in Settings."
+                : "The phone camera is not ready."
+            return
+        }
+        guard wasPrivate == PrivateMode.isOn else { return } // switched while the photo was taken
+        await sendPhoto(photo, text: text)
+    }
+
+    /// Send a photo picked from the library. Drawn again first, which drops its location and other details.
+    func sendPickedPhoto(_ data: Data, text: String = "") async {
+        guard isConnected, let image = UIImage(data: data) else {
+            errorMessage = "Could not read that photo"
+            return
+        }
+        let scale = min(1, 2048 / max(image.size.width * image.scale, image.size.height * image.scale))
+        let size = CGSize(width: image.size.width * image.scale * scale, height: image.size.height * image.scale * scale)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1
+        let jpeg = UIGraphicsImageRenderer(size: size, format: format).jpegData(withCompressionQuality: 0.88) { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        await sendPhoto(jpeg, text: text)
+    }
+
+    private func sendPhoto(_ photo: Data, text: String) async {
+        guard bridge.mode == .channel else { return }
+        speechQueue.removeAll()
+        speechManager.stopSpeaking()
+        isProcessing = true
+        errorMessage = nil
+        if !text.isEmpty { transcript.append(TranscriptMessage(role: .user, text: text)) }
+        transcript.append(TranscriptMessage(role: .photo, text: "", imageData: photo))
+        state = .thinking
+        let mode = "\(modeManager.activeMode.name). \(modeManager.activeMode.systemPrompt)"
+        bridge.sendMessage(text: text, image: photo, source: "photo", mode: mode, lastReplyUnheard: lastReplyUnheard)
+        lastReplyUnheard = false
+        keepListening()
+    }
 
     private func capturePhotoForLook() async -> Data? {
         switch activeFrameSource {

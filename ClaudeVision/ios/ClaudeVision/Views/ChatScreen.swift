@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 
 // MARK: - Theme
@@ -20,6 +21,7 @@ struct ContentView: View {
     @State private var showVoice = false
     @State private var textInput = ""
     @State private var hasRequestedPermissions = false
+    @State private var pickedPhoto: PhotosPickerItem?
     @FocusState private var composerFocused: Bool
 
     var body: some View {
@@ -177,7 +179,7 @@ struct ContentView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField("Reply to Claude", text: $textInput, axis: .vertical)
+            TextField(viewModel.isPrivate ? "Message" : "Reply to Claude", text: $textInput, axis: .vertical)
                 .lineLimit(1...5)
                 .font(.system(size: 17))
                 .foregroundStyle(Theme.text)
@@ -197,6 +199,31 @@ struct ContentView: View {
                         .foregroundStyle(viewModel.wantsListening ? Theme.accent : Theme.secondary)
                         .frame(width: 36, height: 36)
                         .background(Theme.background, in: Circle())
+                }
+
+                Button {
+                    let text = trimmedInput
+                    textInput = ""
+                    composerFocused = false
+                    Task { await viewModel.takeAndSendPhoto(text: text) }
+                } label: {
+                    composerIcon(viewModel.isTakingPhoto ? "hourglass" : "camera.fill")
+                }
+                .disabled(!viewModel.isConnected || viewModel.isTakingPhoto)
+                .accessibilityLabel("Take a photo")
+
+                PhotosPicker(selection: $pickedPhoto, matching: .images) {
+                    composerIcon("photo.on.rectangle")
+                }
+                .disabled(!viewModel.isConnected)
+                .accessibilityLabel("Choose a photo")
+                .onChange(of: pickedPhoto) { _, item in
+                    guard let item else { return }
+                    pickedPhoto = nil
+                    let text = trimmedInput
+                    textInput = ""
+                    composerFocused = false
+                    Task { await viewModel.sendPickedPhoto((try? await item.loadTransferable(type: Data.self)) ?? Data(), text: text) }
                 }
 
                 Spacer()
@@ -229,6 +256,14 @@ struct ContentView: View {
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .padding(.horizontal, 10)
         .padding(.bottom, 8)
+    }
+
+    private func composerIcon(_ name: String) -> some View {
+        Image(systemName: name)
+            .font(.system(size: 16, weight: .medium))
+            .foregroundStyle(Theme.secondary)
+            .frame(width: 36, height: 36)
+            .background(Theme.background, in: Circle())
     }
 
     private var trimmedInput: String {

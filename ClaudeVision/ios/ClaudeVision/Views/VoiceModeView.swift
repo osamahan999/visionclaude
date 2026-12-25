@@ -61,7 +61,7 @@ struct VoiceModeView: View {
 
                 Spacer()
 
-                HStack(spacing: 44) {
+                HStack(spacing: 32) {
                     Button {
                         if viewModel.isConnected {
                             viewModel.toggleListening()
@@ -75,6 +75,18 @@ struct VoiceModeView: View {
                             .frame(width: 64, height: 64)
                             .background(Theme.surface, in: Circle())
                     }
+
+                    Button {
+                        Task { await viewModel.takeAndSendPhoto() }
+                    } label: {
+                        Image(systemName: viewModel.isTakingPhoto ? "hourglass" : "camera.fill")
+                            .font(.system(size: 22, weight: .medium))
+                            .foregroundStyle(Theme.text)
+                            .frame(width: 64, height: 64)
+                            .background(Theme.surface, in: Circle())
+                    }
+                    .disabled(!viewModel.isConnected || viewModel.isTakingPhoto)
+                    .accessibilityLabel("Take a photo")
 
                     Button {
                         dismiss()

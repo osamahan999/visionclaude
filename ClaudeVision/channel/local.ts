@@ -15,13 +15,13 @@ export const LOCAL_MODEL = process.env.VISIONCLAUDE_LOCAL_MODEL ?? 'qwen3.6-35b-
 const MAX_HISTORY_CHARACTERS = 40_000
 const TIMEOUT_MS = 180_000 // the model may have to be loaded first
 
-const PROMPT = 'You are talking with the user through their smart glasses. What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Keep answers short, one to three sentences, unless the user wants more. Their words come from speech recognition and may be slightly garbled; answer the likely meaning. You can see only by calling look, which takes a photo; when you have a photo, read every label and detail in it. You cannot search the web or do anything else outside this conversation, so say so if asked.'
+const PROMPT = 'You are talking with the user through their smart glasses. What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Keep answers short, one to three sentences, unless the user wants more. Their words come from speech recognition and may be slightly garbled; answer the likely meaning. You have a camera: calling look takes a photo through their glasses and shows it to you. Whenever they ask you to take a photo, look, or see something, or a photo would answer the question, call look at once. Never ask whether you should, and never say that you cannot see or take photos, even if you said so earlier. They can also send you a photo with the photo button. When you have a photo, read every label and detail in it. You cannot search the web or do anything else outside this conversation, so say so if asked.'
 
 const LOOK = {
   type: 'function',
   function: {
     name: 'look',
-    description: 'Take one photo with the camera of the glasses and see it. Use it when the user asks you to look at, see, read, identify or check something in front of them, or asks about "this" or "that" and nothing said before explains it.',
+    description: 'Take one photo with the camera of the glasses and see it. Use it when the user asks you to look at, see, read, identify or check something in front of them, or asks about "this" or "that" and nothing said before explains it, or asks for a photo in any way, such as "can you take a photo".',
     parameters: { type: 'object', properties: {} },
   },
 }
@@ -79,7 +79,7 @@ function toTurns(history: LocalMessage[]): Turn[] {
   recent.forEach((message, index) => {
     let parts: Part[] = [{ type: 'text', text: message.content }]
     if (message.photo) {
-      parts = [{ type: 'text', text: index === lastPhoto ? 'The photo you took:' : '(You took a photo here. It is deleted, so you can no longer see it.)' }]
+      parts = [{ type: 'text', text: index === lastPhoto ? 'The photo:' : '(There was a photo here. It is deleted, so you can no longer see it.)' }]
       if (index === lastPhoto && message.photo !== 'gone') parts.push(photoPart(message.photo))
     }
     const previous = turns.at(-1)
