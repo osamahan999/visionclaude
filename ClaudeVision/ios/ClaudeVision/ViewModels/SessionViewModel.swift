@@ -26,10 +26,11 @@ class SessionViewModel: ObservableObject {
         didSet {
             bridge.updateConfig(config)
             speechManager.configureElevenLabs(
-                apiKey: config.elevenLabsAPIKey,
+                apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
                 voiceId: config.elevenLabsVoiceId
             )
             speechManager.setVoice(config.elevenLabsVoiceId)
+            speechManager.setAppleVoice(config.appleVoiceId)
             speechManager.setPauseThreshold(config.speechPauseThreshold)
             config.save()
         }
@@ -81,9 +82,10 @@ class SessionViewModel: ObservableObject {
         setupCodeDetection()
         rayBanManager.startMonitoringRegistration()
         speechManager.configureElevenLabs(
-            apiKey: config.elevenLabsAPIKey,
+            apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
             voiceId: config.elevenLabsVoiceId
         )
+        speechManager.setAppleVoice(config.appleVoiceId)
 
         // Forward Ray-Ban frames for SwiftUI reactivity
         rayBanManager.$latestImage
