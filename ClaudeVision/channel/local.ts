@@ -1,8 +1,8 @@
 /**
  * Private conversations with a model on this machine.
  *
- * Nothing said here may leave the house: the model server must be on this machine, the only tool
- * is a photo that is only ever held in memory, and what is said is never logged.
+ * Nothing said here may leave the house: the model server must be on this machine, photos
+ * are only ever held in memory, and what is said is never logged.
  */
 
 import { readFileSync } from 'fs'
@@ -15,15 +15,15 @@ export const LOCAL_MODEL = process.env.VISIONCLAUDE_LOCAL_MODEL ?? 'qwen3.6-35b-
 const MAX_HISTORY_CHARACTERS = 40_000
 const TIMEOUT_MS = 180_000 // the model may have to be loaded first
 
-const PROMPT = 'You are talking with the user through their smart glasses. What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Keep answers short, one to three sentences, unless the user wants more. Their words come from speech recognition and may be slightly garbled; answer the likely meaning. You have a camera: calling look takes a photo through their glasses and shows it to you. Whenever they ask you to take a photo, look, or see something, or a photo would answer the question, call look at once. Never ask whether you should, and never say that you cannot see or take photos, even if you said so earlier. They can also send you a photo with the photo button. When you have a photo, read every label and detail in it. You cannot search the web or do anything else outside this conversation, so say so if asked.'
+const PROMPT = 'You are talking with the user through their smart glasses. What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Keep answers short, one to three sentences, unless the user wants more. Their words come from speech recognition and may be slightly garbled; answer the likely meaning. When they ask you to look at something, a photo is taken through their glasses and you see it here; they can also send one with the photo button. Describe only what is in a photo you can see here, never an imagined one. When you have a photo, read every label and detail in it. You cannot search the web or do anything else outside this conversation, so say so if asked.'
 
-const LOOK = {
-  type: 'function',
-  function: {
-    name: 'look',
-    description: 'Take one photo with the camera of the glasses and see it. Use it when the user asks you to look at, see, read, identify or check something in front of them, or asks about "this" or "that" and nothing said before explains it, or asks for a photo in any way, such as "can you take a photo".',
-    parameters: { type: 'object', properties: {} },
-  },
+const PHOTO_CHECK = `The user wears smart glasses with a camera and talks to an assistant. Decide whether the assistant must take a new photo through the glasses before it can answer the latest message.
+true: they want the assistant to take or send a photo or picture, however they put it ("can you take a photo", "send a photo", "take another one"), or ask it to look at, see, read, identify, judge or check something physical in front of them ("look at this", "what is this", "can you see this", "read this label", "does this look done").
+false: everything else, such as general questions, chat, "this" or "that" meaning something said in the conversation, asking whether they themselves can send a photo ("can I send you a photo"), and questions that the photo already in view answers.`
+
+const YES_NO = {
+  type: 'json_schema',
+  json_schema: { name: 'photo', strict: true, schema: { type: 'object', properties: { photo: { type: 'boolean' } }, required: ['photo'], additionalProperties: false } },
 }
 
 /** A `photo` was taken at this point: the picture itself, or 'gone' once it has left memory. */
@@ -37,23 +37,19 @@ function onThisMachine(): string {
   return URL_BASE
 }
 
-async function complete(messages: Turn[], maxTokens: number, signal: AbortSignal, tools?: unknown[]) {
+async function complete(messages: Turn[], maxTokens: number, signal: AbortSignal, extra: object = {}): Promise<string> {
   let key = ''
   try { key = readFileSync(KEY_FILE, 'utf8').trim() } catch {}
   const resp = await fetch(`${onThisMachine()}/chat/completions`, {
     method: 'POST',
     redirect: 'error',
     headers: { 'content-type': 'application/json', ...(key ? { authorization: `Bearer ${key}` } : {}) },
-    body: JSON.stringify({ model: LOCAL_MODEL, messages, max_tokens: maxTokens, chat_template_kwargs: { enable_thinking: false }, ...(tools ? { tools } : {}) }),
+    body: JSON.stringify({ model: LOCAL_MODEL, messages, max_tokens: maxTokens, chat_template_kwargs: { enable_thinking: false }, ...extra }),
     signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
   })
   if (!resp.ok) throw new Error(`model server status ${resp.status}`)
-  const body = await resp.json() as { choices?: { message?: { content?: string | null; tool_calls?: { function?: { name?: string } }[] } }[] }
-  const message = body.choices?.[0]?.message
-  return {
-    text: (message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim(),
-    wantsToLook: message?.tool_calls?.some(call => call.function?.name === 'look') ?? false,
-  }
+  const body = await resp.json() as { choices?: { message?: { content?: string | null } }[] }
+  return (body.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim()
 }
 
 /** The photo as the model gets it, made smaller when it is very large. Never touches the disk. */
@@ -89,16 +85,39 @@ function toTurns(history: LocalMessage[]): Turn[] {
   return turns
 }
 
+/** Asked apart from the conversation: in a long chat the model starts to pretend it took a photo. */
+export async function needsPhoto(history: LocalMessage[], signal: AbortSignal): Promise<boolean> {
+  const inView = history.some(m => m.photo && m.photo !== 'gone')
+  const said = history.filter(m => m.role === 'user' && !m.photo).slice(-3).map(m => m.content.slice(-600))
+  const latest = said.pop()
+  if (!latest) return false
+  const question = [
+    said.length ? `Earlier messages from the user:\n${said.map(text => `- ${text}`).join('\n')}` : '',
+    inView ? 'A photo taken a moment ago is already in view.' : 'No photo is in view.',
+    `Latest message: ${latest}`,
+  ].filter(Boolean).join('\n\n')
+  const answer = await complete([
+    { role: 'system', content: [{ type: 'text', text: PHOTO_CHECK }] },
+    { role: 'user', content: [{ type: 'text', text: question }] },
+  ], 20, signal, { response_format: YES_NO, temperature: 0 })
+  return (JSON.parse(answer) as { photo: boolean }).photo
+}
+
 /** `look` takes a photo, adds it to the conversation and returns it, or undefined without a camera. */
 export async function localReply(history: LocalMessage[], look: () => Promise<Buffer | undefined>, signal: AbortSignal): Promise<string> {
   const system: Turn = { role: 'system', content: [{ type: 'text', text: PROMPT }] }
-  const first = await complete([system, ...toTurns(history)], 1500, signal, [LOOK])
-  if (!first.wantsToLook || signal.aborted) return first.text
+  const answer = (messages: LocalMessage[], stop: AbortSignal) => complete([system, ...toTurns(messages)], 1500, stop)
+  if (history.at(-1)?.photo) return answer(history, signal) // sent with the photo button
+
+  // Both at once, so the check costs no time when no photo is needed
+  const withoutPhoto = new AbortController()
+  const reply = answer(history, AbortSignal.any([signal, withoutPhoto.signal]))
+  reply.catch(() => {})
+  if (!await needsPhoto(history, signal).catch(() => false)) return reply
+  withoutPhoto.abort()
   const photo = await look()
   if (!photo) return 'I could not get a photo. The camera is not connected or did not answer.'
-  // The same tools again, so the model does not have to read the photo anew for the next question
-  const second = await complete([system, ...toTurns([...history, { role: 'user', content: '', photo }])], 1500, signal, [LOOK])
-  return second.text
+  return answer([...history, { role: 'user', content: '', photo }], signal)
 }
 
 /** Have the model in memory before the first question. */
