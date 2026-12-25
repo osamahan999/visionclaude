@@ -419,6 +419,14 @@ struct SettingsView: View {
                 }
             }
 
+            #if GLASSES_FULL_RES
+            HStack(spacing: 14) {
+                settingIcon("camera.fill", color: .mint)
+                Toggle("Full-size photos (slower)", isOn: $fullResPhotos)
+                    .tint(accentColor)
+            }
+            #endif
+
             // Setup instructions
             Button {
                 showRayBanInstructions = true
@@ -451,6 +459,10 @@ struct SettingsView: View {
     }
 
     // MARK: - Voice Section
+
+    #if GLASSES_FULL_RES
+    @AppStorage(RayBanManager.fullResKey) private var fullResPhotos = true
+    #endif
 
     @AppStorage(InterruptionDetector.settingKey) private var interruptByTalking = true
 

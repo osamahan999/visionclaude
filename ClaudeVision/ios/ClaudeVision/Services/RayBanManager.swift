@@ -46,6 +46,10 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var photoTokens: [AnyListenerToken] = []
     /// The video stream is stopped on purpose for a full-res photo; don't tear the camera down.
     private var isStreamPausedForPhoto = false
+    /// After two failures in a row, normal photos are used until the app is opened again.
+    private var fullResFailures = 0
+    static let fullResKey = "fullResPhotos"
+    private static var wantsFullRes: Bool { UserDefaults.standard.object(forKey: fullResKey) as? Bool ?? true }
     #endif
     private var isWaitingForDevice = false
     private var noDeviceTimeoutTask: Task<Void, Never>?
@@ -333,9 +337,13 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     func capturePhoto(timeout: TimeInterval = 5.0) async -> Data? {
         guard isRunning, let camera, photoContinuation == nil else { return nil }
         #if GLASSES_FULL_RES
-        if let data = await captureFullResPhoto(camera) { return data }
-        print("[RayBan] Full-res photo failed; falling back to stream photo")
-        guard isRunning, photoContinuation == nil else { return nil }
+        // The last photo may still be giving the camera back to the stream
+        guard await waitUntil(timeout: 8, { !self.isStreamPausedForPhoto }) else { return nil }
+        if Self.wantsFullRes, fullResFailures < 2, self.camera === camera {
+            if let data = await captureFullResPhoto(camera) { return data }
+            print("[RayBan] Full-res photo failed; falling back to stream photo")
+        }
+        guard isRunning, self.camera === camera, photoContinuation == nil else { return nil }
         #endif
         guard camera.stream.capturePhoto(format: .jpeg) else {
             print("[RayBan] Photo capture refused")
@@ -359,42 +367,56 @@ class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// photo at `.full` resolution, then starts the stream again. Returns the JPEG untouched.
     private func captureFullResPhoto(_ camera: MWDATCamera.Camera) async -> Data? {
         let photo = camera.photo
-        if photoTokens.isEmpty { observePhoto(photo) }
+        photoState = .stopped
+        observePhoto(photo) // every time: the camera may be a new one
 
         isStreamPausedForPhoto = true
         camera.stream.stop()
         _ = await waitUntil(timeout: 3) { camera.stream.state == .stopped }
 
-        defer {
-            photo.stop()
-            camera.stream.start()
-            // Keep ignoring the stream's own .stopped until it is back (or clearly isn't).
-            Task { @MainActor [weak self] in
-                _ = await self?.waitUntil(timeout: 8) { camera.stream.state == .streaming }
-                self?.isStreamPausedForPhoto = false
-            }
-        }
-
-        if photoState != .started { photo.start() }
-        guard await waitUntil(timeout: 8, { [weak self] in self?.photoState == .started }) else {
+        photo.start()
+        var data: Data?
+        if await waitUntil(timeout: 6, { [weak self] in self?.photoState == .started }) {
+            data = await receiveFullResPhoto(photo)
+        } else {
             print("[RayBan] Photo capability did not start (\(photoState))")
-            return nil
         }
+        fullResFailures = data == nil ? fullResFailures + 1 : 0
 
+        photo.stop()
+        photoTokens = []
+        let resumed = Task { @MainActor in await self.resumeStream(camera) }
+        // A normal photo comes from the stream, so it has to be back first
+        if data == nil { await resumed.value }
+        return data
+    }
+
+    private func receiveFullResPhoto(_ photo: Photo) async -> Data? {
         photoRequestId += 1
         let requestId = photoRequestId
-        let data: Data? = await withCheckedContinuation { continuation in
+        return await withCheckedContinuation { continuation in
             photoContinuation = continuation
             photo.capturePhoto(resolution: .full, quality: .high)
             Task { @MainActor [weak self] in
-                // 12MP over Bluetooth can take a while if Wi-Fi isn't up; DAT 1.2 fixes that.
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                try? await Task.sleep(nanoseconds: 25_000_000_000)
                 guard let self, self.photoRequestId == requestId else { return }
                 print("[RayBan] Full-res photo timed out")
                 self.finishPhoto(nil)
             }
         }
-        return data
+    }
+
+    private func resumeStream(_ paused: MWDATCamera.Camera) async {
+        guard camera === paused else { return } // disconnected meanwhile
+        paused.stream.start()
+        let isBack = await waitUntil(timeout: 8) { paused.stream.state == .streaming }
+        guard camera === paused else { return }
+        isStreamPausedForPhoto = false
+        if !isBack {
+            print("[RayBan] The stream did not come back; reconnecting")
+            stop()
+            try? start()
+        }
     }
 
     private func observePhoto(_ photo: Photo) {
