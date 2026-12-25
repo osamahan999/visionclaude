@@ -96,7 +96,9 @@ export async function localReply(history: LocalMessage[], look: () => Promise<Bu
   if (!first.wantsToLook || signal.aborted) return first.text
   const photo = await look()
   if (!photo) return 'I could not get a photo. The camera is not connected or did not answer.'
-  return (await complete([system, ...toTurns([...history, { role: 'user', content: '', photo }])], 1500, signal)).text
+  // The same tools again, so the model does not have to read the photo anew for the next question
+  const second = await complete([system, ...toTurns([...history, { role: 'user', content: '', photo }])], 1500, signal, [LOOK])
+  return second.text
 }
 
 /** Have the model in memory before the first question. */
