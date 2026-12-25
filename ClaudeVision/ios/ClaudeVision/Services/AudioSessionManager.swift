@@ -4,13 +4,49 @@ import AVFoundation
 class AudioSessionManager {
     static let shared = AudioSessionManager()
 
+    static let phoneMicForMusicKey = "phoneMicForMusic"
+
+    /// Another app, such as Spotify, is playing. Updated by SpeechManager.
+    private(set) var isMusicPlaying = false
+    private var differentReadings = 0
+
+    /// Using the glasses' microphone turns everything they play into phone-call sound,
+    /// so while music plays the phone listens instead.
+    var usesPhoneMic: Bool {
+        isMusicPlaying && UserDefaults.standard.object(forKey: Self.phoneMicForMusicKey) as? Bool ?? true
+    }
+
+    /// Call once a second. Returns true when music started or stopped; gaps between songs do not count.
+    func checkForMusic() -> Bool {
+        guard AVAudioSession.sharedInstance().isOtherAudioPlaying != isMusicPlaying else {
+            differentReadings = 0
+            return false
+        }
+        differentReadings += 1
+        guard differentReadings >= (isMusicPlaying ? 4 : 2) else { return false }
+        differentReadings = 0
+        isMusicPlaying.toggle()
+        print("[Audio] Music \(isMusicPlaying ? "started" : "stopped")")
+        return true
+    }
+
     private init() {
         setupNotifications()
     }
 
     /// Configure for voice chat with Bluetooth mic support (Meta Ray-Ban glasses)
-    func configureForVoiceChat() throws {
+    /// `quietsMusic` turns other apps down while Claude speaks.
+    func configureForVoiceChat(quietsMusic: Bool = false) throws {
         let session = AVAudioSession.sharedInstance()
+        // Without mixing, opening the mic would stop Spotify
+        let mixing: AVAudioSession.CategoryOptions = quietsMusic && isMusicPlaying ? [.mixWithOthers, .duckOthers] : .mixWithOthers
+
+        if usesPhoneMic {
+            try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP, mixing])
+            try session.setPreferredInput(session.availableInputs?.first { $0.portType == .builtInMic })
+            try session.setActive(true)
+            return
+        }
 
         // .allowBluetooth = HFP (Hands-Free Profile) — enables Bluetooth MIC INPUT
         // .allowBluetoothA2DP = A2DP — high-quality Bluetooth OUTPUT only
@@ -19,7 +55,7 @@ class AudioSessionManager {
         try session.setCategory(
             .playAndRecord,
             mode: .voiceChat,
-            options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP]
+            options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP, mixing]
         )
         try session.setActive(true)
 
@@ -113,7 +149,7 @@ class AudioSessionManager {
         case .newDeviceAvailable:
             // New Bluetooth device connected — try to route mic to it
             print("[Audio] New audio device connected")
-            routeToBluetoothMicIfAvailable()
+            if !usesPhoneMic { routeToBluetoothMicIfAvailable() }
         case .oldDeviceUnavailable:
             print("[Audio] Audio device disconnected — falling back to iPhone mic")
         default:

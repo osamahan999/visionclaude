@@ -6,7 +6,10 @@ enum TriggerPhrase {
     static let settingKey = "waitForTriggerPhrase"
     static let spoken = "Hey Claude"
 
-    static var isEnabled: Bool { UserDefaults.standard.bool(forKey: settingKey) }
+    /// Always on while music plays, or the lyrics would be sent as messages.
+    static var isEnabled: Bool {
+        UserDefaults.standard.bool(forKey: settingKey) || AudioSessionManager.shared.isMusicPlaying
+    }
 
     // Speech recognition often mishears the name, so close matches count after a greeting.
     private static let greetings: Set<String> = ["hey", "hay", "hi", "eh"]

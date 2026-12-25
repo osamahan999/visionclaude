@@ -455,6 +455,8 @@ struct SettingsView: View {
 
     @AppStorage(TriggerPhrase.settingKey) private var needsTriggerPhrase = false
 
+    @AppStorage(AudioSessionManager.phoneMicForMusicKey) private var phoneMicForMusic = true
+
     private var voiceSection: some View {
         Section {
             VStack(alignment: .leading, spacing: 8) {
@@ -483,6 +485,12 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 14) {
+                settingIcon("music.note", color: .green)
+                Toggle("Phone mic during music", isOn: $phoneMicForMusic)
+                    .tint(accentColor)
+            }
+
+            HStack(spacing: 14) {
                 settingIcon("speaker.wave.3.fill", color: .green)
                 Text("TTS Provider")
                 Spacer()
@@ -498,7 +506,7 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.")
+            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.\n\nWhile music plays, \"\(TriggerPhrase.spoken)\" is always needed. The phone's microphone listens then, because using the one in the glasses makes music sound like a phone call.")
         }
     }
 

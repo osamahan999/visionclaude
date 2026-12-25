@@ -389,6 +389,7 @@ class SessionViewModel: ObservableObject {
     /// Reopen the mic when it closed by itself: recognition timed out, the audio route changed,
     /// or the input was not ready yet. Runs once a second and fails quietly until it works.
     private func keepListening() {
+        speechManager.followMusic()
         if wantsListening { speechManager.keepListeningForInterruption() }
         speechManager.maintainListening()
         speakNext()

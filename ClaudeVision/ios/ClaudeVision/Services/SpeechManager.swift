@@ -265,6 +265,7 @@ class SpeechManager: NSObject, ObservableObject {
 
     /// Let the user talk without the trigger phrase for a few seconds.
     func openForMessage(seconds: TimeInterval) {
+        guard !AudioSessionManager.shared.isMusicPlaying else { return } // the lyrics would be the answer
         openUntil = Date().addingTimeInterval(seconds)
     }
 
@@ -280,6 +281,17 @@ class SpeechManager: NSObject, ObservableObject {
         let expecting = capture == .afterPhrase || phraseAlone
         if isWaitingForPhrase != waiting { isWaitingForPhrase = waiting }
         if isExpectingMessage != expecting { isExpectingMessage = expecting }
+    }
+
+    /// Called once a second: switches how the mic works when music starts or stops.
+    func followMusic() {
+        guard !isSpeaking else { return }
+        // When music stops, let the user finish. When it starts, what was heard may already be lyrics.
+        let isUserTalking = !transcribedText.isEmpty || capture == .afterPhrase || phraseAlone
+        guard !AudioSessionManager.shared.isMusicPlaying || !isUserTalking,
+              AudioSessionManager.shared.checkForMusic() else { return }
+        if AudioSessionManager.shared.isMusicPlaying { openUntil = nil }
+        if isListening { try? startListening() }
     }
 
     /// Called once a second: closes the time to answer without the phrase, and keeps long waits
@@ -299,7 +311,7 @@ class SpeechManager: NSObject, ObservableObject {
 
         let inputNode = audioEngine.inputNode
         // Echo cancellation, so the mic does not hear Claude's own voice
-        let wantsEchoCancellation = InterruptionDetector.isEnabled
+        let wantsEchoCancellation = InterruptionDetector.isEnabled && !AudioSessionManager.shared.usesPhoneMic
         if inputNode.isVoiceProcessingEnabled != wantsEchoCancellation {
             try? inputNode.setVoiceProcessingEnabled(wantsEchoCancellation)
         }
@@ -507,7 +519,7 @@ class SpeechManager: NSObject, ObservableObject {
         stopListening()
         chooseCapture() // the last message is done
         guard InterruptionDetector.isEnabled, canInterrupt() else { return false }
-        try? AudioSessionManager.shared.configureForVoiceChat()
+        try? AudioSessionManager.shared.configureForVoiceChat(quietsMusic: true)
         interruptionDetector = InterruptionDetector(spokenText: text)
         holdRatio = 3.5
         speakingStarted = Date()
@@ -604,7 +616,7 @@ class SpeechManager: NSObject, ObservableObject {
         silenceTimer?.invalidate()
         silenceTimer = nil
         wasInterrupted = false
-        openForMessage(seconds: Self.answerTime)
+        openUntil = Date().addingTimeInterval(Self.answerTime)
         capture = .message
         phraseAlone = true
         restartRecognition()

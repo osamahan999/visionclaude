@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
- * MCP server that gives Claude one tool, `look`: ask the VisionClaude server
- * for a photo from the phone or glasses camera and return it as an image.
+ * MCP server with Claude's tools for the glasses: photos, music, check-in timers,
+ * report modes and the list of handed-off work. The VisionClaude server does the work.
  */
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js'
@@ -51,6 +51,21 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       },
     },
     {
+      name: 'music',
+      description:
+        'Play and control Spotify on the user\'s phone. "play" finds query and plays it now; "queue" plays a song after the current one; "resume", "pause", "next", "previous" and "now_playing" need no query.',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', enum: ['play', 'queue', 'resume', 'pause', 'next', 'previous', 'now_playing'] },
+          query: { type: 'string', description: 'What to find: song title and artist work best. Not raw lyrics.' },
+          kind: { type: 'string', enum: ['track', 'artist', 'album', 'playlist'], description: 'What query names. Default track. The user\'s own playlists are searched first.' },
+          device: { type: 'string', description: 'Only when the user names another device to play on.' },
+        },
+        required: ['action'],
+      },
+    },
+    {
       name: 'my_work',
       description:
         'List the work you handed to subagents and other sessions, in this and your other conversations, with the latest steps of each subagent and your pending check-ins.',
@@ -82,6 +97,10 @@ mcp.setRequestHandler(CallToolRequestSchema, async req => {
         ? `Report mode is now ${result.body.mode}${result.body.mode === 'updates' ? `, a progress line every ${result.body.every_seconds} seconds while work runs` : ''}.`
         : `Could not set the mode: ${result.body.error ?? 'unknown error'}`
       return { content: [{ type: 'text', text }], isError: !result.ok }
+    }
+    if (req.params.name === 'music') {
+      const result = await callServer('/internal/music', args)
+      return { content: [{ type: 'text', text: String(result.body.text ?? 'Spotify did not answer.') }], isError: result.body.ok !== true }
     }
     if (req.params.name === 'my_work') {
       const result = await callServer('/internal/work', {})
