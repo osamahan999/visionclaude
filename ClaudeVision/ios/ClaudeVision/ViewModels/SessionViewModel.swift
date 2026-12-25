@@ -168,6 +168,18 @@ class SessionViewModel: ObservableObject {
             }
         }
 
+        // The server's filter decided the message was not meant for Claude: drop or stop the reply
+        bridge.onCancel = { [weak self] replyId in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.speechQueue.removeAll { $0.id == replyId }
+                if self.speakingReplyId == replyId && self.speechManager.isSpeaking {
+                    self.speechManager.stopSpeaking()
+                    self.finishedSpeaking(nil)
+                }
+            }
+        }
+
         bridge.onDisconnect = { [weak self] in
             Task { @MainActor in
                 self?.state = .disconnected
@@ -196,9 +208,12 @@ class SessionViewModel: ObservableObject {
         speakNext()
     }
 
+    private var speakingReplyId: String?
+
     private func speakNext() {
         guard isConnected, !speechQueue.isEmpty, !speechManager.isSpeaking, !isUserTalking else { return }
         let reply = speechQueue.removeFirst()
+        speakingReplyId = reply.id
         state = .speaking
         if let audioURL = reply.audioURL, let url = URL(string: audioURL) {
             speechManager.playRemoteAudio(url: url, text: reply.text) { [weak self] in
