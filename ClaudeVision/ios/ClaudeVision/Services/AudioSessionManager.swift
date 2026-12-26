@@ -130,6 +130,19 @@ class AudioSessionManager {
         print("[Audio] No Bluetooth mic found — using iPhone mic")
     }
 
+    /// Claude talks while the mic is closed.
+    func configureForSpeaking() {
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
+        try? session.setActive(true)
+    }
+
+    /// Nobody is talking: free the mic and the glasses for other apps, and let music play on.
+    func rest() {
+        deactivate()
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+    }
+
     func deactivate() {
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
@@ -181,8 +194,7 @@ class AudioSessionManager {
         case .began:
             NotificationCenter.default.post(name: .audioInterruptionBegan, object: nil)
         case .ended:
-            // Siri often ends without .shouldResume; the voice chat still wants the mic back
-            try? configureForVoiceChat()
+            // Siri often ends without .shouldResume; voice mode still wants the mic back
             NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
         @unknown default:
             break

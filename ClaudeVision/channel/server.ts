@@ -306,6 +306,16 @@ function screenMessage(screen: Screen, text: string, conversation: Conversation)
   })
 }
 
+/** After a longer time away old answers are not read out; they are in the message list. */
+const UNHEARD_MS = Number(process.env.VISIONCLAUDE_UNHEARD_MS) || 60_000
+let phoneLeftAt = 0
+
+function forgetOldUnheard() {
+  if (Date.now() - phoneLeftAt < UNHEARD_MS) return
+  for (const conversation of store.conversations) conversation.unheard = undefined
+  saveStore()
+}
+
 function speakUnheard() {
   const conversation = currentConversation()
   if (!conversation.unheard?.length || clients.size === 0) return
@@ -1140,10 +1150,12 @@ Bun.serve({
       ws.send(JSON.stringify({ type: 'status', status: 'connected' }))
       ws.send(JSON.stringify({ type: 'conversation', id: conversation.id, title: conversation.title }))
       ensureSession()
+      forgetOldUnheard()
       speakUnheard()
     },
     close: ws => {
       clients.delete(ws)
+      phoneLeftAt = Date.now()
       log(`phone disconnected (${clients.size} total)`)
     },
     message: (_, raw) => {

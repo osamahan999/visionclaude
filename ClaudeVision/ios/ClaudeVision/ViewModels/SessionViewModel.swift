@@ -157,7 +157,7 @@ class SessionViewModel: ObservableObject {
                     self.state = .idle
                     self.errorMessage = nil
                     self.wantsListening = self.isVoiceMode
-                    try? AudioSessionManager.shared.configureForVoiceChat()
+                    if !self.isVoiceMode && !self.speechManager.isSpeaking { AudioSessionManager.shared.rest() }
                     self.startActiveFrameSource()
                     await self.loadCurrentConversation()
                     // The reply may have come while the connection was down
@@ -224,6 +224,8 @@ class SessionViewModel: ObservableObject {
                 return
             }
         }
+        // It came while the app was away and is in the chat. Read out only in voice mode.
+        if reply.isStored && !isVoiceMode { return }
         // An interim line is only worth saying now; the result of a job waits for a quiet moment
         if reply.kind == .interim && isUserTalking { return }
         speechQueue.append(reply)
@@ -358,12 +360,11 @@ class SessionViewModel: ObservableObject {
         rayBanManager.stop()
 
         if activeFrameSource == .rayBan {
-            // Reconfigure audio session for Bluetooth, then route mic
-            try? AudioSessionManager.shared.configureForVoiceChat()
             // Retry mic routing after DAT SDK has had time to set up streaming
             // The SDK may reset the audio route when it starts
             for delay in [0.5, 1.5, 3.0] {
-                DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard self?.wantsListening == true else { return }
                     AudioSessionManager.shared.routeToBluetoothMicIfAvailable()
                 }
             }
@@ -401,6 +402,7 @@ class SessionViewModel: ObservableObject {
         guard wantsListening else {
             dropInterimLines()
             speechManager.stopSpeaking()
+            AudioSessionManager.shared.rest()
             state = isProcessing ? .thinking : .idle
             return
         }
@@ -428,14 +430,31 @@ class SessionViewModel: ObservableObject {
         } else {
             speechManager.stopListening()
             currentTranscription = ""
-            if isConnected && !speechManager.isSpeaking { state = isProcessing ? .thinking : .idle }
+            if !speechManager.isSpeaking {
+                AudioSessionManager.shared.rest()
+                if isConnected { state = isProcessing ? .thinking : .idle }
+            }
         }
+    }
+
+    /// The app is no longer on screen. Voice mode goes on in the pocket; anything else is quiet,
+    /// or iOS would finish a half-spoken sentence the next time the app opens.
+    func leftScreen() {
+        guard !isVoiceMode else { return }
+        wantsListening = false
+        speechQueue.removeAll()
+        speechManager.stopSpeaking()
+        speechManager.stopListening()
+        currentTranscription = ""
+        AudioSessionManager.shared.rest()
+        if isConnected { state = isProcessing ? .thinking : .idle }
     }
 
     func toggleListening() {
         if speechManager.isListening {
             wantsListening = false
             speechManager.stopListening()
+            AudioSessionManager.shared.rest()
             state = isProcessing ? .thinking : .idle
         } else {
             wantsListening = true
@@ -556,7 +575,6 @@ class SessionViewModel: ObservableObject {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
             guard let self, !self.isSteppedAside else { return }
-            try? AudioSessionManager.shared.configureForVoiceChat()
             self.keepListening()
         }
     }

@@ -565,6 +565,7 @@ class SpeechManager: NSObject, ObservableObject {
     private func finishedSpeaking() {
         if interruptionDetector != nil { stopListening() }
         isSpeaking = false
+        if !canInterrupt() { AudioSessionManager.shared.rest() }
     }
 
     func stopListening() {
@@ -578,8 +579,10 @@ class SpeechManager: NSObject, ObservableObject {
         releaseHold(resume: true) // nothing can confirm the interruption any more
         silenceTimer?.invalidate()
         silenceTimer = nil
-        audioEngine.stop()
-        audioEngine.inputNode.removeTap(onBus: 0)
+        if isListening || audioEngine.isRunning { // even asking for the input can wake the mic
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
@@ -731,7 +734,7 @@ class SpeechManager: NSObject, ObservableObject {
         utterance.voice = Self.appleVoice(preferred: appleVoiceId)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
 
-        _ = listenForInterruption(of: text)
+        if !listenForInterruption(of: text) { AudioSessionManager.shared.configureForSpeaking() }
         appleSynthesizer.speak(utterance)
     }
 

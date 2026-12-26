@@ -23,6 +23,7 @@ struct ContentView: View {
     @State private var hasRequestedPermissions = false
     @State private var pickedPhoto: PhotosPickerItem?
     @FocusState private var composerFocused: Bool
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         ZStack {
@@ -77,6 +78,9 @@ struct ContentView: View {
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .background { viewModel.leftScreen() }
         }
         .task {
             guard !hasRequestedPermissions else { return }
