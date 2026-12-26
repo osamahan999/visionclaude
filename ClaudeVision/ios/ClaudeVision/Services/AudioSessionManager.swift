@@ -4,6 +4,7 @@ import AVFoundation
 class AudioSessionManager {
     static let shared = AudioSessionManager()
 
+    static let phoneMicKey = "phoneMic"
     static let phoneMicForMusicKey = "phoneMicForMusic"
 
     /// Another app, such as Spotify, is playing. Updated by SpeechManager.
@@ -11,9 +12,20 @@ class AudioSessionManager {
     private var differentReadings = 0
 
     /// Using the glasses' microphone turns everything they play into phone-call sound,
-    /// so while music plays the phone listens instead.
+    /// so the phone listens instead: always, or only while music plays.
     var usesPhoneMic: Bool {
-        isMusicPlaying && UserDefaults.standard.object(forKey: Self.phoneMicForMusicKey) as? Bool ?? true
+        Self.setting(Self.phoneMicKey) || (isMusicPlaying && Self.setting(Self.phoneMicForMusicKey))
+    }
+
+    private static func setting(_ key: String) -> Bool {
+        UserDefaults.standard.object(forKey: key) as? Bool ?? true
+    }
+
+    /// The glasses play at the ear, too quietly for the phone's microphone. The phone's speaker is not.
+    var micCanHearClaude: Bool {
+        if !usesPhoneMic { return true }
+        let playsOnPhone = AVAudioSession.sharedInstance().currentRoute.outputs.contains { $0.portType == .builtInSpeaker }
+        return playsOnPhone && !isMusicPlaying // echo cancellation would spoil the music
     }
 
     /// Call once a second. Returns true when music started or stopped; gaps between songs do not count.
@@ -65,6 +77,7 @@ class AudioSessionManager {
 
     /// Route audio input to Bluetooth mic (glasses) if available
     func routeToBluetoothMicIfAvailable() {
+        guard !usesPhoneMic else { return }
         let session = AVAudioSession.sharedInstance()
         guard let availableInputs = session.availableInputs else {
             print("[Audio] No available inputs found")
@@ -149,7 +162,7 @@ class AudioSessionManager {
         case .newDeviceAvailable:
             // New Bluetooth device connected — try to route mic to it
             print("[Audio] New audio device connected")
-            if !usesPhoneMic { routeToBluetoothMicIfAvailable() }
+            routeToBluetoothMicIfAvailable()
         case .oldDeviceUnavailable:
             print("[Audio] Audio device disconnected — falling back to iPhone mic")
         default:

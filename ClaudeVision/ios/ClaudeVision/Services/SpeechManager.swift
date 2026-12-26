@@ -4,37 +4,51 @@ import AVFoundation
 
 // MARK: - ElevenLabs Voice Directory
 
-struct ElevenLabsVoice: Identifiable, Codable, Hashable {
+struct ElevenLabsVoice: Identifiable, Hashable {
     let id: String
     let name: String
     let description: String
-    let gender: String
 
-    var icon: String {
-        gender == "female" ? "person.crop.circle.fill" : "person.crop.circle"
-    }
-
-    static let allVoices: [ElevenLabsVoice] = [
-        ElevenLabsVoice(id: "21m00Tcm4TlvDq8ikWAM", name: "Rachel", description: "Calm & warm", gender: "female"),
-        ElevenLabsVoice(id: "29vD33N1CtxCmqQRPOHJ", name: "Drew", description: "Well-rounded", gender: "male"),
-        ElevenLabsVoice(id: "2EiwWnXFnvU5JabPnv8n", name: "Clyde", description: "Deep & strong", gender: "male"),
-        ElevenLabsVoice(id: "5Q0t7uMcjvnagumLfvZi", name: "Paul", description: "Ground news", gender: "male"),
-        ElevenLabsVoice(id: "AZnzlk1XvdvUeBnXmlld", name: "Domi", description: "Assertive", gender: "female"),
-        ElevenLabsVoice(id: "CYw3kZ02Hs0563khs1Fj", name: "Dave", description: "British conversational", gender: "male"),
-        ElevenLabsVoice(id: "D38z5RcWu1voky8WS1ja", name: "Fin", description: "Irish", gender: "male"),
-        ElevenLabsVoice(id: "EXAVITQu4vr4xnSDxMaL", name: "Sarah", description: "Soft & young", gender: "female"),
-        ElevenLabsVoice(id: "ErXwobaYiN019PkySvjV", name: "Antoni", description: "Well-rounded", gender: "male"),
-        ElevenLabsVoice(id: "MF3mGyEYCl7XYWbV9V6O", name: "Elli", description: "Young & emotional", gender: "female"),
-    ]
-
-    static func voice(for id: String) -> ElevenLabsVoice {
-        allVoices.first { $0.id == id } ?? allVoices[0]
+    /// The voices this account has. Asked for each time, because ElevenLabs retires its stock voices.
+    static func all(apiKey: String) async throws -> [ElevenLabsVoice] {
+        struct Response: Decodable {
+            struct Voice: Decodable {
+                let voice_id: String
+                let name: String
+                let description: String?
+            }
+            let voices: [Voice]
+        }
+        var request = URLRequest(url: URL(string: "https://api.elevenlabs.io/v1/voices")!)
+        request.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
+        request.timeoutInterval = 15
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try ElevenLabsTTSClient.check(response, data)
+        return try JSONDecoder().decode(Response.self, from: data).voices.map { voice in
+            let parts = voice.name.components(separatedBy: " - ") // "Sarah - Mature, Reassuring"
+            return ElevenLabsVoice(id: voice.voice_id, name: parts[0],
+                                   description: parts.count > 1 ? parts[1] : voice.description ?? "")
+        }
     }
 }
 
 // MARK: - ElevenLabs REST TTS Client (no package dependency)
 
 class ElevenLabsTTSClient {
+    /// Why ElevenLabs did not speak the last time; empty when it did. Shown in Settings.
+    static let problemKey = "elevenLabsProblem"
+
+    static func check(_ response: URLResponse, _ data: Data) throws {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        guard status != 200 else { return }
+        struct Failure: Decodable {
+            struct Detail: Decodable { let message: String? }
+            let detail: Detail
+        }
+        let reason = (try? JSONDecoder().decode(Failure.self, from: data))?.detail.message ?? "error \(status)"
+        throw NSError(domain: "ElevenLabs", code: status, userInfo: [NSLocalizedDescriptionKey: reason])
+    }
+
     private let apiKey: String
     private let session = URLSession.shared
 
@@ -69,13 +83,7 @@ class ElevenLabsTTSClient {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await session.data(for: request)
-        guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-            let statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
-            let errorBody = String(data: data, encoding: .utf8) ?? "unknown"
-            throw NSError(domain: "ElevenLabs", code: statusCode,
-                         userInfo: [NSLocalizedDescriptionKey: "ElevenLabs API error \(statusCode): \(errorBody)"])
-        }
-
+        try Self.check(response, data)
         return data
     }
 }
@@ -198,7 +206,8 @@ class SpeechManager: NSObject, ObservableObject {
 
     // TTS — ElevenLabs (direct REST, no package)
     private var elevenLabsClient: ElevenLabsTTSClient?
-    private var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel default
+    private var elevenLabsVoiceId = ClaudeConfig().elevenLabsVoiceId
+    private var speechID = 0 // goes up when Claude starts or stops talking
     private var appleVoiceId: String?
 
     // Fallback TTS — Apple (if no ElevenLabs key)
@@ -221,8 +230,6 @@ class SpeechManager: NSObject, ObservableObject {
         if !apiKey.isEmpty {
             elevenLabsClient = ElevenLabsTTSClient(apiKey: apiKey)
             if let voiceId { elevenLabsVoiceId = voiceId }
-            let voice = ElevenLabsVoice.voice(for: elevenLabsVoiceId)
-            print("[Speech] ElevenLabs TTS configured (voice: \(voice.name))")
         } else {
             elevenLabsClient = nil
             print("[Speech] No ElevenLabs key — using Apple TTS fallback")
@@ -248,8 +255,6 @@ class SpeechManager: NSObject, ObservableObject {
 
     func setVoice(_ voiceId: String) {
         elevenLabsVoiceId = voiceId
-        let voice = ElevenLabsVoice.voice(for: voiceId)
-        print("[Speech] Voice changed to: \(voice.name)")
     }
 
     // MARK: - Authorization
@@ -334,7 +339,7 @@ class SpeechManager: NSObject, ObservableObject {
 
         let inputNode = audioEngine.inputNode
         // Echo cancellation, so the mic does not hear Claude's own voice
-        let wantsEchoCancellation = InterruptionDetector.isEnabled && !AudioSessionManager.shared.usesPhoneMic
+        let wantsEchoCancellation = InterruptionDetector.isEnabled && AudioSessionManager.shared.micCanHearClaude
         if inputNode.isVoiceProcessingEnabled != wantsEchoCancellation {
             try? inputNode.setVoiceProcessingEnabled(wantsEchoCancellation)
         }
@@ -654,6 +659,7 @@ class SpeechManager: NSObject, ObservableObject {
 
     func speak(_ text: String) {
         isSpeaking = true
+        speechID += 1
 
         if let client = elevenLabsClient, !PrivateMode.isOn {
             speakWithElevenLabs(client, text: text)
@@ -663,6 +669,7 @@ class SpeechManager: NSObject, ObservableObject {
     }
 
     func stopSpeaking() {
+        speechID += 1
         releaseHold(resume: false)
         if interruptionDetector != nil { stopListening() }
         AudioDataPlayer.shared.stop()
@@ -700,12 +707,12 @@ class SpeechManager: NSObject, ObservableObject {
     }
 
     private func speakWithElevenLabs(_ client: ElevenLabsTTSClient, text: String) {
+        let id = speechID
         Task {
             do {
-                let voiceName = ElevenLabsVoice.voice(for: elevenLabsVoiceId).name
-                print("[Speech] ElevenLabs: synthesizing (voice: \(voiceName))...")
                 let audioData = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
-                print("[Speech] ElevenLabs: received \(audioData.count) bytes, playing...")
+                UserDefaults.standard.removeObject(forKey: ElevenLabsTTSClient.problemKey)
+                guard id == speechID else { return } // stopped before the audio arrived
 
                 let micOpen = self.listenForInterruption(of: text)
                 AudioDataPlayer.shared.play(data: audioData, keepsMicOpen: micOpen) { [weak self] in
@@ -717,7 +724,8 @@ class SpeechManager: NSObject, ObservableObject {
                 }
             } catch {
                 print("[Speech] ElevenLabs error: \(error.localizedDescription)")
-                print("[Speech] Falling back to Apple TTS...")
+                UserDefaults.standard.set(error.localizedDescription, forKey: ElevenLabsTTSClient.problemKey)
+                guard id == speechID else { return }
                 speakWithApple(text)
             }
         }

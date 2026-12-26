@@ -468,6 +468,8 @@ struct SettingsView: View {
 
     @AppStorage(TriggerPhrase.settingKey) private var needsTriggerPhrase = false
 
+    @AppStorage(AudioSessionManager.phoneMicKey) private var phoneMic = true
+
     @AppStorage(AudioSessionManager.phoneMicForMusicKey) private var phoneMicForMusic = true
 
     private var voiceSection: some View {
@@ -498,9 +500,17 @@ struct SettingsView: View {
             }
 
             HStack(spacing: 14) {
-                settingIcon("music.note", color: .green)
-                Toggle("Phone mic during music", isOn: $phoneMicForMusic)
+                settingIcon("iphone", color: .green)
+                Toggle("Listen with the phone's mic", isOn: $phoneMic)
                     .tint(accentColor)
+            }
+
+            if !phoneMic {
+                HStack(spacing: 14) {
+                    settingIcon("music.note", color: .green)
+                    Toggle("Phone mic during music", isOn: $phoneMicForMusic)
+                        .tint(accentColor)
+                }
             }
 
             Picker(selection: Binding(
@@ -537,11 +547,46 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.\n\nWhile music plays, \"\(TriggerPhrase.spoken)\" is always needed. The phone's microphone listens then, because using the one in the glasses makes music sound like a phone call.\n\nDownload more Apple voices in iOS Settings > Accessibility > Spoken Content > Voices.")
+            Text("Controls how long VisionClaude waits after you stop speaking before sending your message. Lower values feel snappier.\n\nWith \"\(TriggerPhrase.spoken)\" on, nothing is sent until you say it. You can answer without it for a few seconds after a reply, and only the phrase or \"stop\" interrupts.\n\nWhile music plays, \"\(TriggerPhrase.spoken)\" is always needed.\n\nThe phone's microphone keeps voices and music in the glasses at full quality; using the one in the glasses makes everything sound like a phone call. Keep the phone where it can hear you.\n\nDownload more Apple voices in iOS Settings > Accessibility > Spoken Content > Voices.")
         }
     }
 
     // MARK: - ElevenLabs Section
+
+    @AppStorage(ElevenLabsTTSClient.problemKey) private var elevenLabsProblem = ""
+    @State private var elevenLabsVoices: [ElevenLabsVoice] = []
+    @State private var isPlayingSample = false
+
+    private func loadElevenLabsVoices() async {
+        elevenLabsVoices = []
+        guard !config.elevenLabsAPIKey.isEmpty else { return elevenLabsProblem = "" }
+        try? await Task.sleep(for: .seconds(0.7)) // still typing
+        guard !Task.isCancelled else { return }
+        do {
+            let voices = try await ElevenLabsVoice.all(apiKey: config.elevenLabsAPIKey)
+            guard !Task.isCancelled else { return }
+            elevenLabsVoices = voices
+            elevenLabsProblem = voices.isEmpty ? "This account has no voices. Create one with Voice Design on elevenlabs.io." : ""
+            if let first = voices.first, !voices.contains(where: { $0.id == config.elevenLabsVoiceId }) {
+                config.elevenLabsVoiceId = first.id
+            }
+        } catch {
+            if !Task.isCancelled { elevenLabsProblem = error.localizedDescription }
+        }
+    }
+
+    private func playElevenLabsSample() async {
+        isPlayingSample = true
+        defer { isPlayingSample = false }
+        do {
+            let audio = try await ElevenLabsTTSClient(apiKey: config.elevenLabsAPIKey)
+                .synthesize(text: "Hi, this is how I'll sound.", voiceId: config.elevenLabsVoiceId)
+            elevenLabsProblem = ""
+            AudioDataPlayer.shared.play(data: audio) {}
+        } catch {
+            elevenLabsProblem = error.localizedDescription
+        }
+    }
 
     private var elevenLabsSection: some View {
         Section {
@@ -554,21 +599,16 @@ struct SettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
             }
+            .task(id: config.elevenLabsAPIKey) { await loadElevenLabsVoices() }
 
             if !config.elevenLabsAPIKey.isEmpty {
-                let selectedVoice = ElevenLabsVoice.voice(for: config.elevenLabsVoiceId)
-
-                // Voice picker (Navigation-style for better UX)
                 Picker(selection: $config.elevenLabsVoiceId) {
-                    ForEach(ElevenLabsVoice.allVoices) { voice in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(voice.name)
-                                    .font(.body)
-                                Text(voice.description)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
+                    ForEach(elevenLabsVoices) { voice in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(voice.name)
+                            Text(voice.description)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                         .tag(voice.id)
                     }
@@ -576,15 +616,25 @@ struct SettingsView: View {
                     HStack(spacing: 14) {
                         settingIcon("person.wave.2.fill", color: .cyan)
                         Text("Voice")
-                        Spacer()
-                        Text(selectedVoice.name)
-                            .foregroundStyle(.secondary)
                     }
                 }
-                .onChange(of: config.elevenLabsVoiceId) { _, newValue in
-                    let voice = ElevenLabsVoice.voice(for: newValue)
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    print("[Settings] Voice changed to: \(voice.name)")
+                .pickerStyle(.navigationLink)
+                .disabled(elevenLabsVoices.isEmpty)
+
+                Button {
+                    Task { await playElevenLabsSample() }
+                } label: {
+                    HStack(spacing: 14) {
+                        settingIcon("play.fill", color: .cyan)
+                        Text(isPlayingSample ? "Getting the sample\u{2026}" : "Play a sample")
+                    }
+                }
+                .disabled(isPlayingSample || elevenLabsVoices.isEmpty)
+
+                if !elevenLabsProblem.isEmpty {
+                    Text("ElevenLabs: \(elevenLabsProblem)")
+                        .font(.footnote)
+                        .foregroundStyle(.red)
                 }
             }
         } header: {
@@ -592,7 +642,7 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Add an ElevenLabs API key to unlock premium text-to-speech voices with natural intonation.")
+            Text("Create a key at elevenlabs.io with access to Text to Speech and Voices (read). With a key, Claude's replies are sent to ElevenLabs to be spoken; private conversations never are. When the monthly allowance runs out, the Apple voice takes over.")
         }
     }
 

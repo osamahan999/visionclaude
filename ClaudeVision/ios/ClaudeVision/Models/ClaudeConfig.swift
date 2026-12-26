@@ -7,7 +7,7 @@ struct ClaudeConfig: Codable {
     var videoJPEGQuality: Double = 0.85
     var speechPauseThreshold: TimeInterval = 2.5
     var elevenLabsAPIKey: String = ""
-    var elevenLabsVoiceId: String = "21m00Tcm4TlvDq8ikWAM" // Rachel (default)
+    var elevenLabsVoiceId: String = "EXAVITQu4vr4xnSDxMaL" // Sarah
     var channelToken: String = ""
     // Optional so settings saved before these existed still decode
     var ttsProvider: String? = nil   // "apple" or "elevenlabs"; nil means ElevenLabs when a key is set

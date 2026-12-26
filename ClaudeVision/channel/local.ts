@@ -112,7 +112,12 @@ export async function needsPhoto(history: LocalMessage[], signal: AbortSignal): 
 /** `look` takes a photo, adds it to the conversation and returns it, or undefined without a camera. */
 export async function localReply(personality: string, history: LocalMessage[], look: () => Promise<Buffer | undefined>, signal: AbortSignal): Promise<string> {
   const system: Turn = { role: 'system', content: [{ type: 'text', text: systemPrompt(personality) }] }
-  const answer = (messages: LocalMessage[], stop: AbortSignal) => complete([system, ...toTurns(messages)], 1500, stop)
+  const answer = (messages: LocalMessage[], stop: AbortSignal) => {
+    const turns = toTurns(messages)
+    // Without this it keeps to how it talked earlier in a conversation that began with another personality
+    if (personality) turns.at(-1)?.content.push({ type: 'text', text: '(Answer as the character described at the start, even if earlier replies did not.)' })
+    return complete([system, ...turns], 1500, stop)
+  }
   if (history.at(-1)?.photo) return answer(history, signal) // sent with the photo button
 
   // Both at once, so the check costs no time when no photo is needed
