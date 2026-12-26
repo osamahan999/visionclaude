@@ -115,7 +115,7 @@ export async function localReply(personality: string, history: LocalMessage[], l
   const answer = (messages: LocalMessage[], stop: AbortSignal) => {
     const turns = toTurns(messages)
     // Without this it keeps to how it talked earlier in a conversation that began with another personality
-    if (personality) turns.at(-1)?.content.push({ type: 'text', text: '(Answer as the character described at the start, even if earlier replies did not.)' })
+    if (personality) turns.at(-1)?.content.push({ type: 'text', text: `(Reminder of who you are, not something the user said just now: ${personality}\nAnswer the message above as this character. If your earlier replies said you were anyone else, that was wrong.)` })
     return complete([system, ...turns], 1500, stop)
   }
   if (history.at(-1)?.photo) return answer(history, signal) // sent with the photo button

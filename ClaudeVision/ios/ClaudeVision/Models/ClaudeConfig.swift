@@ -13,6 +13,13 @@ struct ClaudeConfig: Codable {
     var ttsProvider: String? = nil   // "apple" or "elevenlabs"; nil means ElevenLabs when a key is set
     var appleVoiceId: String? = nil  // AVSpeechSynthesisVoice.identifier; nil means best English voice
 
+    var elevenLabsFast: Bool? = nil  // the quicker voice model, which cannot laugh or sigh
+
+    /// Claude may write directions like "[laughs]", because the voice can act them out.
+    var usesExpressiveVoice: Bool {
+        usesElevenLabs && elevenLabsFast != true
+    }
+
     /// ElevenLabs only speaks when chosen and a key is set.
     var usesElevenLabs: Bool {
         !elevenLabsAPIKey.isEmpty && ttsProvider != "apple"

@@ -56,8 +56,7 @@ class ElevenLabsTTSClient {
         self.apiKey = apiKey
     }
 
-    /// Synthesize with optimized latency settings
-    func synthesize(text: String, voiceId: String) async throws -> Data {
+    func synthesize(text: String, voiceId: String, expressive: Bool) async throws -> Data {
         // Use streaming endpoint for lower time-to-first-byte
         let url = URL(string: "https://api.elevenlabs.io/v1/text-to-speech/\(voiceId)/stream")!
         var request = URLRequest(url: url)
@@ -65,20 +64,13 @@ class ElevenLabsTTSClient {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("audio/mpeg", forHTTPHeaderField: "Accept")
         request.setValue(apiKey, forHTTPHeaderField: "xi-api-key")
-        request.timeoutInterval = 15
+        request.timeoutInterval = expressive ? 25 : 15
 
         let body: [String: Any] = [
-            "text": text,
-            // Flash model — ~75% faster than multilingual_v2, still high quality
-            "model_id": "eleven_flash_v2_5",
-            "voice_settings": [
-                "stability": 0.5,
-                "similarity_boost": 0.75,
-                "style": 0.0,
-                "use_speaker_boost": true
-            ],
-            // Optimize for low latency
-            "optimize_streaming_latency": 3
+            "text": expressive ? text : VoiceTags.removed(from: text),
+            "model_id": expressive ? "eleven_v4" : "eleven_flash_v2_5",
+            // Lower stability varies the delivery more
+            "voice_settings": ["stability": expressive ? 0.35 : 0.5, "similarity_boost": 0.75]
         ]
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
@@ -207,6 +199,7 @@ class SpeechManager: NSObject, ObservableObject {
     // TTS — ElevenLabs (direct REST, no package)
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId = ClaudeConfig().elevenLabsVoiceId
+    private var isExpressive = false
     private var speechID = 0 // goes up when Claude starts or stops talking
     private var appleVoiceId: String?
 
@@ -226,7 +219,8 @@ class SpeechManager: NSObject, ObservableObject {
 
     // MARK: - Configuration
 
-    func configureElevenLabs(apiKey: String, voiceId: String? = nil) {
+    func configureElevenLabs(apiKey: String, voiceId: String? = nil, expressive: Bool) {
+        isExpressive = expressive
         if !apiKey.isEmpty {
             elevenLabsClient = ElevenLabsTTSClient(apiKey: apiKey)
             if let voiceId { elevenLabsVoiceId = voiceId }
@@ -710,11 +704,11 @@ class SpeechManager: NSObject, ObservableObject {
         let id = speechID
         Task {
             do {
-                let audioData = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
+                let audioData = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId, expressive: isExpressive)
                 UserDefaults.standard.removeObject(forKey: ElevenLabsTTSClient.problemKey)
                 guard id == speechID else { return } // stopped before the audio arrived
 
-                let micOpen = self.listenForInterruption(of: text)
+                let micOpen = self.listenForInterruption(of: VoiceTags.removed(from: text))
                 AudioDataPlayer.shared.play(data: audioData, keepsMicOpen: micOpen) { [weak self] in
                     Task { @MainActor in
                         self?.finishedSpeaking()
@@ -731,7 +725,8 @@ class SpeechManager: NSObject, ObservableObject {
         }
     }
 
-    private func speakWithApple(_ text: String) {
+    private func speakWithApple(_ taggedText: String) {
+        let text = VoiceTags.removed(from: taggedText)
         let utterance = AVSpeechUtterance(string: text)
         utterance.voice = Self.appleVoice(preferred: appleVoiceId)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate

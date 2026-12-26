@@ -27,7 +27,8 @@ class SessionViewModel: ObservableObject {
             bridge.updateConfig(config)
             speechManager.configureElevenLabs(
                 apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
-                voiceId: config.elevenLabsVoiceId
+                voiceId: config.elevenLabsVoiceId,
+                expressive: config.usesExpressiveVoice
             )
             speechManager.setVoice(config.elevenLabsVoiceId)
             speechManager.setAppleVoice(config.appleVoiceId)
@@ -87,7 +88,8 @@ class SessionViewModel: ObservableObject {
         rayBanManager.startMonitoringRegistration()
         speechManager.configureElevenLabs(
             apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
-            voiceId: config.elevenLabsVoiceId
+            voiceId: config.elevenLabsVoiceId,
+            expressive: config.usesExpressiveVoice
         )
         speechManager.setAppleVoice(config.appleVoiceId)
 
@@ -197,7 +199,7 @@ class SessionViewModel: ObservableObject {
 
     private func receive(_ reply: ClaudeReply) {
         if !reply.isStored {
-            transcript.append(TranscriptMessage(role: .assistant, text: reply.text))
+            transcript.append(TranscriptMessage(role: .assistant, text: VoiceTags.removed(from: reply.text)))
         }
         if reply.kind == .answer {
             isProcessing = false
@@ -508,6 +510,12 @@ class SessionViewModel: ObservableObject {
         await handleUserSpeech(text.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
+    /// What Claude is told about how to answer; the server passes it on when it changes.
+    private var modeNote: String {
+        let mode = "\(modeManager.activeMode.name). \(modeManager.activeMode.systemPrompt)"
+        return config.usesExpressiveVoice && !PrivateMode.isOn ? "\(mode) \(VoiceTags.instructions)" : mode
+    }
+
     private func handleUserSpeech(_ text: String) async {
         // Talking again before the reply adds to the message Claude is already working on
         let isAddition = isProcessing
@@ -532,7 +540,7 @@ class SessionViewModel: ObservableObject {
         errorMessage = nil
 
         // No photo is sent with a question. Claude asks for one (onCaptureRequest) when told to look.
-        let mode = "\(modeManager.activeMode.name). \(modeManager.activeMode.systemPrompt)"
+        let mode = modeNote
         let source = activeFrameSource == .rayBan ? "rayban" : "iphone"
 
         if bridge.mode == .channel {
@@ -618,7 +626,7 @@ class SessionViewModel: ObservableObject {
         if !text.isEmpty { transcript.append(TranscriptMessage(role: .user, text: text)) }
         transcript.append(TranscriptMessage(role: .photo, text: "", imageData: photo))
         state = .thinking
-        let mode = "\(modeManager.activeMode.name). \(modeManager.activeMode.systemPrompt)"
+        let mode = modeNote
         bridge.sendMessage(text: text, image: photo, source: "photo", mode: mode, lastReplyUnheard: lastReplyUnheard)
         lastReplyUnheard = false
         keepListening()
@@ -662,7 +670,7 @@ class SessionViewModel: ObservableObject {
                 case "photo":
                     return TranscriptMessage(role: .photo, text: "", imagePath: message.image)
                 default:
-                    return TranscriptMessage(role: .assistant, text: message.text)
+                    return TranscriptMessage(role: .assistant, text: VoiceTags.removed(from: message.text))
                 }
             }
         }

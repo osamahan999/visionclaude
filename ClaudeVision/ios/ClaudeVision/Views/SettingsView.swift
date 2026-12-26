@@ -580,7 +580,8 @@ struct SettingsView: View {
         defer { isPlayingSample = false }
         do {
             let audio = try await ElevenLabsTTSClient(apiKey: config.elevenLabsAPIKey)
-                .synthesize(text: "Hi, this is how I'll sound.", voiceId: config.elevenLabsVoiceId)
+                .synthesize(text: "[clears throat] Hmm... so this is how I'll sound. [laughs] Not bad, right?",
+                            voiceId: config.elevenLabsVoiceId, expressive: config.elevenLabsFast != true)
             elevenLabsProblem = ""
             AudioDataPlayer.shared.play(data: audio) {}
         } catch {
@@ -621,6 +622,15 @@ struct SettingsView: View {
                 .pickerStyle(.navigationLink)
                 .disabled(elevenLabsVoices.isEmpty)
 
+                HStack(spacing: 14) {
+                    settingIcon("theatermasks.fill", color: .cyan)
+                    Toggle("Expressive (laughs, sighs)", isOn: Binding(
+                        get: { config.elevenLabsFast != true },
+                        set: { config.elevenLabsFast = !$0 }
+                    ))
+                    .tint(accentColor)
+                }
+
                 Button {
                     Task { await playElevenLabsSample() }
                 } label: {
@@ -642,7 +652,7 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Create a key at elevenlabs.io with access to Text to Speech and Voices (read). With a key, Claude's replies are sent to ElevenLabs to be spoken; private conversations never are. When the monthly allowance runs out, the Apple voice takes over.")
+            Text("Create a key at elevenlabs.io with access to Text to Speech and Voices (read). With a key, Claude's replies are sent to ElevenLabs to be spoken; private conversations never are. Turn Expressive off for faster answers that use half as much of the allowance. When the monthly allowance runs out, the Apple voice takes over.")
         }
     }
 
