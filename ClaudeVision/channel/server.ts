@@ -14,7 +14,7 @@ import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 import { music, onSpotifyClosed, type MusicRequest } from './spotify'
-import { localReply, loadLocalModel, LOCAL_MODEL } from './local'
+import { localReply, loadLocalModel, writeHandoff, HANDOFF_AFTER, HANDOFF_KEEPS, LOCAL_MODEL, type LocalMessage } from './local'
 import { classify, warmUp, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -127,6 +127,8 @@ type Conversation = {
   checkIns?: CheckIn[] // timers Claude set, kept so a restart does not lose them
   work?: Work[] // what Claude handed to subagents and other sessions
   local?: boolean // private, with the model on this machine; Claude never gets it
+  handoff?: { text: string; until: string } // the local model's notes on every message up to that time
+  character?: string // hash of the personality that all messages after the handoff were written with
 }
 type ReportMode = 'updates' | 'hands_off'
 type CheckIn = { id: string; at: number; about: string }
@@ -768,6 +770,7 @@ function selectConversation(id: string): Conversation | undefined {
     saveStore()
     ensureSession()
     if (conversation.local) loadLocalModel()
+    void handOffIfLong(conversation)
   }
   broadcast({ type: 'conversation', id: conversation.id, title: conversation.title })
   speakUnheard()
@@ -776,6 +779,43 @@ function selectConversation(id: string): Conversation | undefined {
 
 // ── Private conversations ───────────────────────────────────────────────────
 const localRequests = new Map<string, AbortController>()
+const handoffs = new Set<string>()
+
+/** The messages the model still gets word for word. */
+function afterHandoff(conversation: Conversation): StoredMessage[] {
+  const until = conversation.handoff?.until ?? ''
+  return conversation.messages.filter(m => m.ts > until)
+}
+
+function toLocal(messages: StoredMessage[]): LocalMessage[] {
+  return messages.map(m => m.role === 'photo'
+    ? { role: 'user', content: '', photo: privatePhoto?.message === m ? privatePhoto.bytes : 'gone' }
+    : { role: m.role, content: m.text })
+}
+
+function characterID(): string {
+  return Bun.hash(personality()).toString(36)
+}
+
+/** In a long private conversation, have the model write notes and go on from those. */
+async function handOffIfLong(conversation: Conversation) {
+  const open = afterHandoff(conversation)
+  if (!conversation.local || open.length < HANDOFF_AFTER || handoffs.has(conversation.id)) return
+  handoffs.add(conversation.id)
+  const started = Date.now()
+  try {
+    const done = open.slice(0, -HANDOFF_KEEPS)
+    const text = await writeHandoff(personality(), conversation.handoff?.text ?? '', toLocal(done), new AbortController().signal)
+    if (!text || !store.conversations.includes(conversation)) return
+    conversation.handoff = { text, until: done.at(-1)!.ts }
+    saveStore()
+    log(`private: handoff written in ${Date.now() - started}ms`)
+  } catch (error) {
+    log(`private: no handoff (${error instanceof Error ? error.name : 'error'})`) // tried again after the next reply
+  } finally {
+    handoffs.delete(conversation.id)
+  }
+}
 
 async function deliverLocally(conversation: Conversation, text: string, withPhoto: boolean, voice: string) {
   if (!text.trim() && !withPhoto) return
@@ -789,10 +829,11 @@ async function deliverLocally(conversation: Conversation, text: string, withPhot
   const started = Date.now()
   let answer: string
   try {
-    const history = conversation.messages.map(m => m.role === 'photo'
-      ? { role: 'user' as const, content: '', photo: privatePhoto?.message === m ? privatePhoto.bytes : 'gone' as const }
-      : { role: m.role, content: m.text })
-    answer = await localReply(personality(), voice, history, () => lookPrivately(conversation), request.signal)
+    const history = afterHandoff(conversation)
+    const character = characterID()
+    if (!history.some(m => m.role === 'assistant')) conversation.character = character
+    const isNewCharacter = !!personality() && conversation.character !== character
+    answer = await localReply({ personality: personality(), isNewCharacter, voice, handoff: conversation.handoff?.text ?? '' }, toLocal(history), () => lookPrivately(conversation), request.signal)
     if (request.signal.aborted) return
     if (answer) remember(conversation, 'assistant', answer)
     log(`private: ${answer ? 'answered' : 'empty answer'} in ${Date.now() - started}ms`)
@@ -804,6 +845,7 @@ async function deliverLocally(conversation: Conversation, text: string, withPhot
     if (localRequests.get(conversation.id) === request) localRequests.delete(conversation.id)
   }
   if (store.conversations.includes(conversation)) speakAnswer(conversation, answer || 'Sorry, the local model did not answer. Try again.', false)
+  void handOffIfLong(conversation)
 }
 
 /** Switch between Claude and the private model: the last conversation of that kind, or a new one. */
@@ -1150,6 +1192,7 @@ Bun.serve({
       ws.send(JSON.stringify({ type: 'status', status: 'connected' }))
       ws.send(JSON.stringify({ type: 'conversation', id: conversation.id, title: conversation.title }))
       ensureSession()
+      void handOffIfLong(conversation)
       forgetOldUnheard()
       speakUnheard()
     },
