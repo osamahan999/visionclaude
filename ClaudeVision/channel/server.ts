@@ -777,7 +777,7 @@ function selectConversation(id: string): Conversation | undefined {
 // ── Private conversations ───────────────────────────────────────────────────
 const localRequests = new Map<string, AbortController>()
 
-async function deliverLocally(conversation: Conversation, text: string, withPhoto = false) {
+async function deliverLocally(conversation: Conversation, text: string, withPhoto: boolean, voice: string) {
   if (!text.trim() && !withPhoto) return
   // Talking again before the answer: start over with both messages
   localRequests.get(conversation.id)?.abort()
@@ -792,7 +792,7 @@ async function deliverLocally(conversation: Conversation, text: string, withPhot
     const history = conversation.messages.map(m => m.role === 'photo'
       ? { role: 'user' as const, content: '', photo: privatePhoto?.message === m ? privatePhoto.bytes : 'gone' as const }
       : { role: m.role, content: m.text })
-    answer = await localReply(personality(), history, () => lookPrivately(conversation), request.signal)
+    answer = await localReply(personality(), voice, history, () => lookPrivately(conversation), request.signal)
     if (request.signal.aborted) return
     if (answer) remember(conversation, 'assistant', answer)
     log(`private: ${answer ? 'answered' : 'empty answer'} in ${Date.now() - started}ms`)
@@ -815,9 +815,9 @@ function switchLocal(on: boolean): Conversation {
   return selectConversation(next.id)!
 }
 
-function deliver(text: string, mode: string | undefined, imagePath?: string, lastReplyUnheard = false, withPrivatePhoto = false) {
+function deliver(text: string, mode: string | undefined, imagePath?: string, lastReplyUnheard = false, withPrivatePhoto = false, voice = '') {
   const conversation = currentConversation()
-  if (conversation.local) return void deliverLocally(conversation, text, withPrivatePhoto)
+  if (conversation.local) return void deliverLocally(conversation, text, withPrivatePhoto, voice)
   const target = ensureSession()
   if (!target) {
     const notice = 'This conversation is open in Remote Control. Take it back from the conversation list to talk to it here.'
@@ -1160,12 +1160,12 @@ Bun.serve({
     },
     message: (_, raw) => {
       try {
-        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string; unheard?: boolean; private?: boolean }
+        const msg = JSON.parse(String(raw)) as { text?: string; mode?: string; image?: string; unheard?: boolean; private?: boolean; voice?: string }
         // Said in private mode, but the switch is off here: drop it, Claude must not get it
         if (msg.private && !currentConversation().local) return log('private message dropped: private mode is off')
         const image = msg.image ? saveImage(Buffer.from(msg.image, 'base64'), 'ws') : undefined
         const { text, mode } = splitLegacyText(msg.text?.trim() ?? '')
-        if (text || msg.image) deliver(text, msg.mode || mode, image, msg.unheard, !!msg.image)
+        if (text || msg.image) deliver(text, msg.mode || mode, image, msg.unheard, !!msg.image, msg.voice)
       } catch (e) {
         log(`bad message from phone: ${e instanceof Error ? e.name : 'error'}`)
       }

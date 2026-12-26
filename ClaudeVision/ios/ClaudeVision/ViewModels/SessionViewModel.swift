@@ -29,7 +29,8 @@ class SessionViewModel: ObservableObject {
             speechManager.configureElevenLabs(
                 apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
                 voiceId: config.elevenLabsVoiceId,
-                expressive: config.usesExpressiveVoice
+                expressive: config.usesExpressiveVoice,
+                inPrivate: config.elevenLabsInPrivate != false
             )
             speechManager.setVoice(config.elevenLabsVoiceId)
             speechManager.setAppleVoice(config.appleVoiceId)
@@ -98,7 +99,8 @@ class SessionViewModel: ObservableObject {
         speechManager.configureElevenLabs(
             apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
             voiceId: config.elevenLabsVoiceId,
-            expressive: config.usesExpressiveVoice
+            expressive: config.usesExpressiveVoice,
+            inPrivate: config.elevenLabsInPrivate != false
         )
         speechManager.setAppleVoice(config.appleVoiceId)
 
@@ -589,7 +591,13 @@ class SessionViewModel: ObservableObject {
     /// What Claude is told about how to answer; the server passes it on when it changes.
     private var modeNote: String {
         let mode = "\(modeManager.activeMode.name). \(modeManager.activeMode.systemPrompt)"
-        return config.usesExpressiveVoice && !PrivateMode.isOn ? "\(mode) \(VoiceTags.instructions)" : mode
+        return voiceNote.map { "\(mode) \($0)" } ?? mode
+    }
+
+    /// How to write for the voice that will read the reply, when it can act.
+    private var voiceNote: String? {
+        guard config.usesExpressiveVoice, !PrivateMode.isOn || config.elevenLabsInPrivate != false else { return nil }
+        return VoiceTags.instructions
     }
 
     private func handleUserSpeech(_ text: String) async {
@@ -621,7 +629,7 @@ class SessionViewModel: ObservableObject {
         let source = activeFrameSource == .rayBan ? "rayban" : "iphone"
 
         if bridge.mode == .channel {
-            bridge.sendMessage(text: text, source: source, mode: mode, lastReplyUnheard: lastReplyUnheard)
+            bridge.sendMessage(text: text, source: source, mode: mode, voice: voiceNote, lastReplyUnheard: lastReplyUnheard)
             lastReplyUnheard = false
             keepListening()
             // Reply comes back via onReply callback — don't set isProcessing = false here
@@ -704,7 +712,7 @@ class SessionViewModel: ObservableObject {
         transcript.append(TranscriptMessage(role: .photo, text: "", imageData: photo))
         state = .thinking
         let mode = modeNote
-        bridge.sendMessage(text: text, image: photo, source: "photo", mode: mode, lastReplyUnheard: lastReplyUnheard)
+        bridge.sendMessage(text: text, image: photo, source: "photo", mode: mode, voice: voiceNote, lastReplyUnheard: lastReplyUnheard)
         lastReplyUnheard = false
         keepListening()
     }

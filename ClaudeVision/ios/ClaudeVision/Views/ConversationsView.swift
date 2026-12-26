@@ -25,7 +25,9 @@ struct ConversationsView: View {
                         }
                     }
                 } footer: {
-                    Text("Talk to the model on your home server instead of Claude. Your speech is recognized on this iPhone, and your words and photos stay on your home network.")
+                    Text("Talk to the model on your home server instead of Claude. Your speech is recognized on this iPhone, and your words and photos stay on your home network."
+                         + (viewModel.config.usesElevenLabs && viewModel.config.elevenLabsInPrivate != false
+                            ? " The model's replies are sent to ElevenLabs to be spoken; you can turn that off in Settings." : ""))
                 }
 
                 Section {

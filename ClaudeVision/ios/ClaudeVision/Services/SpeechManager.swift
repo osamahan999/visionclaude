@@ -200,6 +200,7 @@ class SpeechManager: NSObject, ObservableObject {
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId = ClaudeConfig().elevenLabsVoiceId
     private var isExpressive = false
+    private var speaksPrivateReplies = false
     private var speechID = 0 // goes up when Claude starts or stops talking
     private var appleVoiceId: String?
 
@@ -219,8 +220,9 @@ class SpeechManager: NSObject, ObservableObject {
 
     // MARK: - Configuration
 
-    func configureElevenLabs(apiKey: String, voiceId: String? = nil, expressive: Bool) {
+    func configureElevenLabs(apiKey: String, voiceId: String? = nil, expressive: Bool, inPrivate: Bool) {
         isExpressive = expressive
+        speaksPrivateReplies = inPrivate
         if !apiKey.isEmpty {
             elevenLabsClient = ElevenLabsTTSClient(apiKey: apiKey)
             if let voiceId { elevenLabsVoiceId = voiceId }
@@ -658,7 +660,7 @@ class SpeechManager: NSObject, ObservableObject {
         isSpeaking = true
         speechID += 1
 
-        if let client = elevenLabsClient, !PrivateMode.isOn {
+        if let client = elevenLabsClient, !PrivateMode.isOn || speaksPrivateReplies {
             speakWithElevenLabs(client, text: text)
         } else {
             speakWithApple(text)

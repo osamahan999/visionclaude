@@ -18,9 +18,10 @@ const TIMEOUT_MS = 180_000 // the model may have to be loaded first
 const PROMPT = 'You are talking with the user through their smart glasses. What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Keep answers short, one to three sentences, unless the user wants more. Their words come from speech recognition and may be slightly garbled; answer the likely meaning. When they ask you to look at something, a photo is taken through their glasses and you see it here; they can also send one with the photo button. Describe only what is in a photo you can see here, never an imagined one. When you have a photo, read every label and detail in it. You cannot search the web or do anything else outside this conversation, so say so if asked.'
 
 /** Who the model is comes first; how to answer comes last, so that it still holds in character. */
-function systemPrompt(personality: string): string {
-  if (!personality) return PROMPT
-  return `This is who you are. It was written by the user, so "you" in it is you:\n${personality}\n\nBe this character in every reply, whatever the subject, without announcing or explaining it. Do not fall back to the voice of a general assistant.\n\n${PROMPT}`
+function systemPrompt(personality: string, voice: string): string {
+  const howToAnswer = voice ? `${PROMPT}\n\n${voice}` : PROMPT
+  if (!personality) return howToAnswer
+  return `This is who you are. It was written by the user, so "you" in it is you:\n${personality}\n\nBe this character in every reply, whatever the subject, without announcing or explaining it. Do not fall back to the voice of a general assistant.\n\n${howToAnswer}`
 }
 
 const PHOTO_CHECK = `The user wears smart glasses with a camera and talks to an assistant. Decide whether the assistant must take a new photo through the glasses before it can answer the latest message.
@@ -110,8 +111,8 @@ export async function needsPhoto(history: LocalMessage[], signal: AbortSignal): 
 }
 
 /** `look` takes a photo, adds it to the conversation and returns it, or undefined without a camera. */
-export async function localReply(personality: string, history: LocalMessage[], look: () => Promise<Buffer | undefined>, signal: AbortSignal): Promise<string> {
-  const system: Turn = { role: 'system', content: [{ type: 'text', text: systemPrompt(personality) }] }
+export async function localReply(personality: string, voice: string, history: LocalMessage[], look: () => Promise<Buffer | undefined>, signal: AbortSignal): Promise<string> {
+  const system: Turn = { role: 'system', content: [{ type: 'text', text: systemPrompt(personality, voice) }] }
   const answer = (messages: LocalMessage[], stop: AbortSignal) => {
     const turns = toTurns(messages)
     // Without this it keeps to how it talked earlier in a conversation that began with another personality

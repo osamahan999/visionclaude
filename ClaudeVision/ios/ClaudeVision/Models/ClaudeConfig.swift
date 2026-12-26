@@ -15,6 +15,8 @@ struct ClaudeConfig: Codable {
 
     var elevenLabsFast: Bool? = nil  // the quicker voice model, which cannot laugh or sigh
 
+    var elevenLabsInPrivate: Bool? = nil  // nil means yes: private replies are sent to ElevenLabs too
+
     /// Claude may write directions like "[laughs]", because the voice can act them out.
     var usesExpressiveVoice: Bool {
         usesElevenLabs && elevenLabsFast != true

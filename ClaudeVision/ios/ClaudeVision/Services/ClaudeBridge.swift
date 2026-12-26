@@ -195,7 +195,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     // MARK: - Send Messages
 
     /// Send text + optional image via WebSocket (channel mode)
-    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil, lastReplyUnheard: Bool = false) {
+    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil, voice: String? = nil, lastReplyUnheard: Bool = false) {
         guard mode == .channel else {
             if PrivateMode.isOn { return }
             // Fallback to REST
@@ -219,6 +219,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
             payload["unheard"] = true
         }
         if PrivateMode.isOn {
+            payload["voice"] = voice // the private model gets no mode, only this
             payload["private"] = true // the server drops it if it is not in private mode itself
         }
 
