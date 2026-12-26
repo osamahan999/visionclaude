@@ -1,6 +1,7 @@
 import Foundation
 import Combine
 import UIKit
+import UserNotifications
 
 enum SessionState: String {
     case disconnected = "Disconnected"
@@ -75,6 +76,14 @@ class SessionViewModel: ObservableObject {
     @Published private(set) var wantsListening = false
     private var isVoiceMode = false
     private var listeningWatchdog: Timer?
+    /// The mic is given up until then so Siri (or a call) can have it.
+    private var steppedAsideUntil: Date?
+    private var isSteppedAside: Bool {
+        guard let until = steppedAsideUntil else { return false }
+        if until > Date() { return true }
+        steppedAsideUntil = nil
+        return false
+    }
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
         self.config = config
@@ -184,6 +193,11 @@ class SessionViewModel: ObservableObject {
             }
         }
 
+        // The server needs an app opened on the phone, such as Spotify so music can play
+        bridge.onOpenApp = { url, title in
+            Task { @MainActor in AppOpener.open(url, title: title) }
+        }
+
         bridge.onDisconnect = { [weak self] in
             Task { @MainActor in
                 self?.state = .disconnected
@@ -215,7 +229,7 @@ class SessionViewModel: ObservableObject {
     private var speakingReplyId: String?
 
     private func speakNext() {
-        guard isConnected, !speechQueue.isEmpty, !speechManager.isSpeaking, !isUserTalking else { return }
+        guard !isSteppedAside, isConnected, !speechQueue.isEmpty, !speechManager.isSpeaking, !isUserTalking else { return }
         let reply = speechQueue.removeFirst()
         speakingReplyId = reply.id
         state = .speaking
@@ -428,6 +442,7 @@ class SessionViewModel: ObservableObject {
     /// Reopen the mic when it closed by itself: recognition timed out, the audio route changed,
     /// or the input was not ready yet. Runs once a second and fails quietly until it works.
     private func keepListening() {
+        if isSteppedAside { return }
         speechManager.followMusic()
         if wantsListening { speechManager.keepListeningForInterruption() }
         speechManager.maintainListening()
@@ -490,13 +505,56 @@ class SessionViewModel: ObservableObject {
 
         speechManager.setPauseThreshold(config.speechPauseThreshold)
 
-        NotificationCenter.default.publisher(for: .audioInterruptionBegan)
-            .sink { [weak self] _ in
-                self?.speechManager.stopListening()
-                self?.speechManager.stopSpeaking()
-                self?.state = .idle
+        // "Hey Siri" / "stop listening": let go of the mic for a while so Siri can hear the user
+        speechManager.$transcribedText
+            .receive(on: RunLoop.main)
+            .sink { [weak self] text in
+                guard let self, !text.isEmpty, StepAsidePhrase.matches(text) else { return }
+                self.stepAside(for: StepAsidePhrase.seconds)
             }
             .store(in: &cancellables)
+
+        // Siri, a call or another app took the audio session: stay out of its way until it is done
+        NotificationCenter.default.publisher(for: .audioInterruptionBegan)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.speechManager.stopListening()
+                self.speechManager.stopSpeaking()
+                self.state = .idle
+                // Ended normally clears this; the limit covers an end that never arrives
+                self.steppedAsideUntil = Date().addingTimeInterval(60)
+            }
+            .store(in: &cancellables)
+        NotificationCenter.default.publisher(for: .audioInterruptionEnded)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                // Give Siri a moment to finish talking before the mic comes back
+                self.steppedAsideUntil = Date().addingTimeInterval(2)
+            }
+            .store(in: &cancellables)
+    }
+
+    /// Close the mic and give up the audio session so Siri can listen, then come back by itself.
+    func stepAside(for seconds: TimeInterval) {
+        guard !isSteppedAside else { return }
+        print("[Session] Stepping aside for \(Int(seconds))s so Siri can hear")
+        steppedAsideUntil = Date().addingTimeInterval(seconds)
+        speechManager.stopListening()
+        speechManager.stopSpeaking()
+        speechManager.transcribedText = ""
+        currentTranscription = ""
+        state = isProcessing ? .thinking : .idle
+        // Short delay so the engine is fully stopped before the session is released
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+            AudioSessionManager.shared.deactivate()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            guard let self, !self.isSteppedAside else { return }
+            try? AudioSessionManager.shared.configureForVoiceChat()
+            self.keepListening()
+        }
     }
 
     // MARK: - Send Message
@@ -508,6 +566,7 @@ class SessionViewModel: ObservableObject {
 
     private func handleUserSpeech(_ text: String) async {
         // Talking again before the reply adds to the message Claude is already working on
+        if StepAsidePhrase.matches(text) { stepAside(for: StepAsidePhrase.seconds); return }
         let isAddition = isProcessing
         guard !isAddition || bridge.mode == .channel else { return }
         if !isVoiceMode { // the mic button in the chat takes one message
@@ -703,5 +762,57 @@ class SessionViewModel: ObservableObject {
         } catch {
             errorMessage = "Could not delete that conversation"
         }
+    }
+}
+
+/// Opens another app for the server. iOS only lets an app open another while it is on screen,
+/// so otherwise the user gets a notification to tap.
+@MainActor
+enum AppOpener {
+    static let urlKey = "openURL"
+
+    static func requestPermission() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
+
+    static func open(_ url: URL, title: String) {
+        if UIApplication.shared.applicationState == .active {
+            UIApplication.shared.open(url) { opened in
+                if !opened { notify(url, title: title) }
+            }
+        } else {
+            notify(url, title: title)
+        }
+    }
+
+    private static func notify(_ url: URL, title: String) {
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = "Tap to open it."
+        content.sound = .default
+        content.interruptionLevel = .timeSensitive
+        content.userInfo = [urlKey: url.absoluteString]
+        UNUserNotificationCenter.current().add(
+            UNNotificationRequest(identifier: "open-\(url.scheme ?? "app")", content: content, trigger: nil))
+    }
+}
+
+/// Tapping one of AppOpener's notifications opens its app.
+final class NotificationTapHandler: NSObject, UNUserNotificationCenterDelegate {
+    static let shared = NotificationTapHandler()
+
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        if let text = response.notification.request.content.userInfo[AppOpener.urlKey] as? String,
+           let url = URL(string: text) {
+            DispatchQueue.main.async { UIApplication.shared.open(url) }
+        }
+        completionHandler()
+    }
+
+    // Shown even while the app is open (it is opened straight away then, so this is rare)
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .sound])
     }
 }

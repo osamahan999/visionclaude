@@ -1,9 +1,12 @@
 import SwiftUI
 import MWDATCore
+import UserNotifications
 
 @main
 struct ClaudeVisionApp: App {
     init() {
+        UNUserNotificationCenter.current().delegate = NotificationTapHandler.shared
+        Task { @MainActor in AppOpener.requestPermission() }
         do {
             try Wearables.configure()
             print("[App] DAT SDK configured")

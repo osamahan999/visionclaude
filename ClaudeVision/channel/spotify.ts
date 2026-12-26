@@ -97,16 +97,38 @@ async function api<T>(method: string, path: string, body?: unknown): Promise<T |
 }
 
 const NO_DEVICE = 'Spotify is not open on the phone. Ask the user to open the Spotify app once, then try again.'
+const NO_DEVICE_ASKED = 'Spotify is not open on the phone. The glasses app tried to open it and sent a notification; ask the user to tap it (or open Spotify), then try again.'
+
+/** Set by the server: asks the phone app to open Spotify (directly if on screen, else by a notification). */
+let askPhoneToOpen: (() => void) | undefined
+export function onSpotifyClosed(ask: () => void) { askPhoneToOpen = ask }
+
+async function listDevices(): Promise<Device[]> {
+  return ((await api<{ devices: Device[] }>('GET', '/me/player/devices'))?.devices ?? []).filter(d => d.id && !d.is_restricted)
+}
+
+/** Opens Spotify on the phone and waits for it to show up as a device. */
+async function wakePhone(): Promise<Device | undefined> {
+  if (!askPhoneToOpen) return undefined
+  askPhoneToOpen()
+  for (let i = 0; i < 10; i++) {
+    await Bun.sleep(1500)
+    const devices = await listDevices()
+    const device = devices.find(d => d.type === 'Smartphone') ?? devices.find(d => d.is_active)
+    if (device) return device
+  }
+  throw new MusicError(NO_DEVICE_ASKED)
+}
 
 /** The device to play on: the one named, else the one in use, else the phone. */
 async function chooseDevice(name?: string): Promise<string> {
-  const devices = ((await api<{ devices: Device[] }>('GET', '/me/player/devices'))?.devices ?? []).filter(d => d.id && !d.is_restricted)
+  const devices = await listDevices()
   if (name) {
     const wanted = devices.find(d => d.name.toLowerCase().includes(name.toLowerCase()))
     if (!wanted) throw new MusicError(`Spotify does not see a device called ${name}. It sees: ${devices.map(d => d.name).join(', ') || 'none'}.`)
     return wanted.id!
   }
-  const device = devices.find(d => d.is_active) ?? devices.find(d => d.type === 'Smartphone')
+  const device = devices.find(d => d.is_active) ?? devices.find(d => d.type === 'Smartphone') ?? await wakePhone()
   if (!device) throw new MusicError(NO_DEVICE)
   return device.id!
 }

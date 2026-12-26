@@ -46,6 +46,22 @@ enum TriggerPhrase {
     }
 }
 
+/// Spoken requests to let go of the mic so Siri can hear the user.
+enum StepAsidePhrase {
+    static let seconds: TimeInterval = 15
+    private static let phrases: [[String]] = [
+        ["hey", "siri"], ["hey", "seri"], ["hey", "series"], ["hey", "serious"], ["hey", "sorry"],
+        ["stop", "listening"], ["talk", "to", "siri"],
+    ]
+
+    /// True when the text is (or starts with) one of the phrases.
+    static func matches(_ text: String) -> Bool {
+        let words = SpokenWord.all(in: text).map(\.text)
+        if words.first == "heysiri" { return true }
+        return phrases.contains { phrase in words.count >= phrase.count && Array(words.prefix(phrase.count)) == phrase }
+    }
+}
+
 /// A recognized word in lower case without punctuation, and where it was in the original text.
 struct SpokenWord {
     let text: String

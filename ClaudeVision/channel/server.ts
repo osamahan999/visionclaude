@@ -13,7 +13,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync, readdir
 import { homedir, networkInterfaces } from 'os'
 import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
-import { music, type MusicRequest } from './spotify'
+import { music, onSpotifyClosed, type MusicRequest } from './spotify'
 import { classify, warmUp, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -184,6 +184,7 @@ type WireOut =
   | { type: 'capture'; id: string }
   | { type: 'conversation'; id: string; title: string }
   | { type: 'cancel'; id: string } // stop saying this reply, or drop it from the queue
+  | { type: 'open_app'; url: string; title: string } // open another app on the phone, or notify if not on screen
 
 const clients = new Set<ServerWebSocket<unknown>>()
 let seq = 0
@@ -193,6 +194,9 @@ function broadcast(m: WireOut) {
   const data = JSON.stringify(m)
   for (const ws of clients) if (ws.readyState === 1) ws.send(data)
 }
+
+// Spotify only becomes a playback device once its app is running on the phone
+onSpotifyClosed(() => broadcast({ type: 'open_app', url: 'spotify:', title: 'Open Spotify so the glasses can play music' }))
 
 // ── Voice ───────────────────────────────────────────────────────────────────
 let ttsAvailable = false

@@ -38,6 +38,7 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     var onDisconnect: (() -> Void)?
     var onCaptureRequest: ((String) -> Void)?        // (capture id)
     var onConversation: ((String, String) -> Void)?  // (id, title)
+    var onOpenApp: ((URL, String) -> Void)?          // (url, what to tell the user)
     var onCancel: ((String) -> Void)?                // (reply id) the server's filter withdrew it
 
     private var webSocket: URLSessionWebSocketTask?
@@ -175,6 +176,11 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
 
             case "cancel":
                 if let replyId = json["id"] as? String { self.onCancel?(replyId) }
+
+            case "open_app":
+                if let text = json["url"] as? String, let url = URL(string: text) {
+                    self.onOpenApp?(url, json["title"] as? String ?? "Open the app")
+                }
 
             case "thinking":
                 let thinkText = json["text"] as? String ?? ""
