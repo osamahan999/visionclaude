@@ -181,13 +181,9 @@ class AudioSessionManager {
         case .began:
             NotificationCenter.default.post(name: .audioInterruptionBegan, object: nil)
         case .ended:
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume) {
-                    try? configureForVoiceChat()
-                    NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
-                }
-            }
+            // Siri often ends without .shouldResume; the voice chat still wants the mic back
+            try? configureForVoiceChat()
+            NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
         @unknown default:
             break
         }
