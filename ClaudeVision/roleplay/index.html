@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Private chat</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#141216);--side:light-dark(#f3eef1,#1b181e);--ink:light-dark(#1d1820,#eee9ef);--dim:light-dark(#6d6370,#9d93a1);--mine:light-dark(#5b2a4e,#6b3560);--line:light-dark(#e2d9df,#2e2932);--hot:#e0506e}
+*{box-sizing:border-box;min-width:0}
+html,body{height:100%;margin:0}
+body{display:grid;grid-template-columns:250px minmax(0,1fr);background:var(--bg);color:var(--ink);font:16px/1.55 "Segoe UI",system-ui,sans-serif}
+button{font:inherit;color:inherit;background:none;border:0;border-radius:10px;min-height:40px;padding:0 12px;cursor:pointer}
+button:hover{background:light-dark(#0000000d,#ffffff12)}
+button:disabled{opacity:.4;cursor:default}
+:focus-visible{outline:2px solid var(--hot);outline-offset:1px}
+aside{background:var(--side);padding:14px 10px;overflow-y:auto;display:flex;flex-direction:column;gap:4px}
+#chats{display:grid;gap:2px;margin-top:8px}
+#chats button{text-align:left;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;width:100%}
+#chats [aria-current=true]{background:light-dark(#e6d9e1,#352c38)}
+.new{background:var(--mine);color:#fff}.new:hover{background:var(--mine);filter:brightness(1.15)}
+main{display:grid;grid-template-rows:auto minmax(0,1fr) auto;height:100%}
+header{display:flex;gap:4px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--line)}
+header h1{font-size:16px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+[aria-pressed=true]{background:light-dark(#e6d9e1,#352c38)}
+#log{overflow-y:auto;padding:24px 16px}
+#log>div{max-width:720px;margin:0 auto 14px;white-space:pre-wrap;overflow-wrap:anywhere}
+#log .user{display:flex;justify-content:flex-end}
+#log .user span{background:var(--mine);color:#fff;border-radius:18px 18px 4px 18px;padding:9px 15px;max-width:80%}
+#log .assistant{font-size:17px}
+#log .assistant i{color:var(--dim)}
+#log .empty,#log .waiting{color:var(--dim)}
+#log .problem{color:var(--hot)}
+.tools{display:flex;gap:2px;margin-left:-12px;color:var(--dim);font-size:14px}
+form{display:flex;gap:8px;align-items:flex-end;max-width:752px;width:100%;margin:0 auto;padding:10px 16px 18px}
+textarea{font:inherit;color:inherit;background:var(--side);border:1px solid var(--line);border-radius:14px;padding:10px 14px;resize:none;width:100%}
+#text{height:46px;max-height:200px;field-sizing:content}
+form button{height:46px;background:var(--side);border:1px solid var(--line);flex:none}
+#mic[aria-pressed=true]{background:var(--hot);color:#fff}
+dialog{width:min(720px,92vw);border:1px solid var(--line);border-radius:18px;background:var(--bg);color:var(--ink);padding:22px}
+dialog::backdrop{background:#0008}
+dialog h2{margin:0 0 4px;font-size:20px}dialog p{margin:0 0 12px;color:var(--dim)}
+#personality{height:46vh}
+dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+@media(max-width:700px){body{grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}aside{max-height:150px}}
+</style>
+</head>
+<body>
+<aside>
+  <button class="new" id="new">New chat</button>
+  <nav id="chats" aria-label="Chats"></nav>
+</aside>
+<main>
+  <header>
+    <h1 id="title"></h1>
+    <button id="voice" aria-pressed="false" title="Read replies aloud">Voice</button>
+    <button id="edit">Personality</button>
+    <button id="delete">Delete</button>
+  </header>
+  <div id="log" aria-live="polite"></div>
+  <form id="form">
+    <button type="button" id="mic" aria-pressed="false" title="Talk; it sends when you pause">Talk</button>
+    <textarea id="text" rows="1" placeholder="Say something" aria-label="Your message"></textarea>
+    <button id="send">Send</button>
+  </form>
+</main>
+<dialog id="dialog">
+  <h2>Personality</h2>
+  <p>Who the character is. New chats start with the last one you saved.</p>
+  <textarea id="personality" maxlength="8000" aria-label="Personality"></textarea>
+  <div><button id="cancel">Cancel</button><button class="new" id="save">Save</button></div>
+</dialog>
+<script>
+{
+const $ = id => document.getElementById(id)
+let chat, busy = false, speaking = null, listening = null, handsFree = false
+let voiceOn = localStorage.voice === 'on'
+
+const get = async path => { const r = await fetch(path); if (!r.ok) throw Error((await r.json()).error); return r.json() }
+const post = async (path, text) => {
+  const r = await fetch(path, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => { throw Error('The connection to beast is gone. Close this and start it again.') })
+  if (!r.ok) throw Error((await r.json().catch(() => ({}))).error ?? 'That did not work.')
+  return r
+}
+const row = (kind, text) => {
+  const div = document.createElement('div')
+  div.className = kind
+  if (kind === 'user') div.append(Object.assign(document.createElement('span'), { textContent: text }))
+  else for (const part of text.split(/(\[[^\]]*\]|\*[^*\n]+\*)/)) {
+    const isSound = /^[[*]/.test(part)
+    div.append(isSound ? Object.assign(document.createElement('i'), { textContent: part.replace(/^\*|\*$/g, '') }) : part)
+  }
+  return div
+}
+function tool(name, action) {
+  return Object.assign(document.createElement('button'), { textContent: name, onclick: action, disabled: busy })
+}
+function draw(extra) {
+  $('title').textContent = chat.title
+  $('log').replaceChildren(...chat.messages.map(m => row(m.role, m.content)))
+  if (!chat.messages.length) $('log').append(row('empty', chat.personality ? 'Say hello.' : 'Set a personality first, then say hello.'))
+  if (chat.messages.length && !busy) {
+    const tools = document.createElement('div')
+    tools.className = 'tools'
+    tools.append(tool('Try again', () => answer('again')), tool('Take back', undo))
+    $('log').append(tools)
+  }
+  if (extra) $('log').append(extra)
+  $('log').scrollTop = $('log').scrollHeight
+  $('send').disabled = busy
+}
+async function drawList() {
+  const { chats } = await get('/chats')
+  $('chats').replaceChildren(...chats.map(c => {
+    const b = Object.assign(document.createElement('button'), { textContent: c.title, onclick: () => open(c.id) })
+    b.setAttribute('aria-current', c.id === chat?.id)
+    return b
+  }))
+  return chats
+}
+async function open(id) {
+  if (busy) return
+  quiet()
+  chat = id ? await get('/chats/' + id) : await (await post('/chats')).json()
+  localStorage.chat = chat.id
+  draw()
+  await drawList()
+  $('text').focus()
+}
+async function answer(action, text) {
+  if (busy) return
+  quiet()
+  busy = true
+  if (action === 'say') chat.messages.push({ role: 'user', content: text })
+  else chat.messages.length = chat.messages.findLastIndex(m => m.role === 'user') + 1
+  let line = row('waiting', '…')
+  draw(line)
+  let problem
+  try {
+    const reader = (await post(`/chats/${chat.id}/${action}`, text)).body.pipeThrough(new TextDecoderStream()).getReader()
+    let reply = ''
+    for (let piece; !(piece = await reader.read()).done;) {
+      reply += piece.value
+      const next = row('assistant', reply), log = $('log'), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80
+      line.replaceWith(next)
+      line = next
+      if (atEnd) log.scrollTop = log.scrollHeight
+    }
+    reply = reply.trim()
+    chat.messages.push({ role: 'assistant', content: reply })
+    if (chat.title === 'New chat') chat.title = text.slice(0, 48)
+    if (voiceOn) void speak(reply)
+    else if (handsFree) void listen()
+  } catch (error) { problem = row('problem', error.message) }
+  busy = false
+  draw(problem)
+  void drawList()
+}
+async function undo() {
+  const { chat: now, said } = await (await post(`/chats/${chat.id}/undo`)).json()
+  chat = now
+  draw()
+  $('text').value = said
+  $('text').focus()
+}
+
+function quiet() { speaking?.pause(); speaking = null }
+async function speak(text) {
+  try {
+    const sound = await (await post('/voice', text)).blob()
+    const player = speaking = new Audio(URL.createObjectURL(sound))
+    player.onended = () => { if (speaking === player) { speaking = null; if (handsFree) void listen() } }
+    await player.play()
+  } catch (error) { $('log').append(row('problem', error.message)) }
+}
+
+const PAUSE = 1300, LONGEST = 60000
+async function listen() {
+  if (listening || busy) return
+  quiet()
+  let stream
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }) }
+  catch { stopTalking(); return draw(row('problem', 'The browser may not use your microphone. Allow it next to the address.')) }
+  if (!handsFree) return stream.getTracks().forEach(t => t.stop())
+  const recorder = new MediaRecorder(stream), parts = [], audio = new AudioContext(), meter = audio.createAnalyser()
+  audio.createMediaStreamSource(stream).connect(meter)
+  const wave = new Float32Array(meter.fftSize)
+  let floor = .004, voiced = 0, last = Date.now()
+  const started = last
+  recorder.ondataavailable = e => parts.push(e.data)
+  const timer = setInterval(() => {
+    meter.getFloatTimeDomainData(wave)
+    const level = Math.sqrt(wave.reduce((sum, x) => sum + x * x, 0) / wave.length)
+    if (level > Math.max(floor * 3, .01)) { voiced++; last = Date.now() }
+    else floor += (level - floor) * .05
+    if (voiced > 4 ? Date.now() - last > PAUSE || Date.now() - started > LONGEST : Date.now() - started > LONGEST) recorder.stop()
+  }, 50)
+  recorder.onstop = async () => {
+    clearInterval(timer); stream.getTracks().forEach(t => t.stop()); void audio.close(); listening = null
+    if (!handsFree) return
+    if (voiced <= 4) return void listen()
+    try {
+      const r = await fetch('/transcribe/' + chat.id, { method: 'POST', body: new Blob(parts) })
+      const { text, error } = await r.json()
+      if (error) throw Error(error)
+      if (text) await answer('say', text); else void listen()
+    } catch (error) { stopTalking(); draw(row('problem', error.message)) }
+  }
+  listening = recorder
+  recorder.start()
+}
+function stopTalking() {
+  handsFree = false
+  $('mic').setAttribute('aria-pressed', false)
+  $('mic').textContent = 'Talk'
+  if (listening) listening.stop()
+}
+$('mic').onclick = () => {
+  if (handsFree) return stopTalking()
+  handsFree = true
+  $('mic').setAttribute('aria-pressed', true)
+  $('mic').textContent = 'Stop'
+  void listen()
+}
+
+$('form').onsubmit = e => {
+  e.preventDefault()
+  const text = $('text').value.trim()
+  if (!text || busy) return
+  $('text').value = ''
+  void answer('say', text)
+}
+$('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit() } }
+const showVoice = () => $('voice').setAttribute('aria-pressed', voiceOn)
+$('voice').onclick = () => { voiceOn = !voiceOn; localStorage.voice = voiceOn ? 'on' : 'off'; showVoice(); if (!voiceOn) quiet() }
+$('new').onclick = () => open()
+$('edit').onclick = () => { $('personality').value = chat.personality; $('dialog').showModal() }
+$('cancel').onclick = () => $('dialog').close()
+$('save').onclick = async () => {
+  chat.personality = $('personality').value.trim()
+  await post(`/chats/${chat.id}/personality`, chat.personality)
+  $('dialog').close()
+  draw()
+}
+$('delete').onclick = async () => {
+  if (busy || !confirm('Delete this chat for good?')) return
+  await post(`/chats/${chat.id}/delete`)
+  await open((await drawList())[0]?.id)
+}
+showVoice()
+get('/chats').then(({ chats }) => open((chats.find(c => c.id === localStorage.chat) ?? chats[0])?.id)).catch(error => $('log').append(row('problem', error.message)))
+}
+</script>
+</body>
+</html>

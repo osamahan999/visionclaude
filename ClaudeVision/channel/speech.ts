@@ -15,6 +15,11 @@ export function names(about: string): string[] {
   return [...new Set([...about.matchAll(/(?<=[\p{L}\p{N},;:'’"“)]\s+["“(]?)\p{Lu}\p{Ll}+/gu)].map(m => m[0]))].slice(0, 30)
 }
 
+/** It leaves memory when idle; this brings it back before the first words are said. */
+export function warmUpSpeech() {
+  void fetch(`${URL_BASE}/health`).catch(() => {})
+}
+
 /** `about` is text with names the user is likely to say. Null when there is no transcription. */
 export async function transcribe(audio: Buffer, about: string, signal: AbortSignal): Promise<string | null> {
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(URL_BASE).hostname)) throw new Error('speech recognition must run on this machine')

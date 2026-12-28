@@ -15,7 +15,8 @@ export const LOCAL_MODEL = process.env.VISIONCLAUDE_LOCAL_MODEL ?? 'qwen3.6-35b-
 const MAX_HISTORY_CHARACTERS = 40_000
 const TIMEOUT_MS = 180_000 // the model may have to be loaded first
 
-const PROMPT = 'You are talking with the user through their smart glasses. What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Their words come from speech recognition and may be slightly garbled; answer the likely meaning. When they ask you to look at something, a photo is taken through their glasses and you see it here; they can also send one with the photo button. Describe only what is in a photo you can see here, never an imagined one. When you have a photo, read every label and detail in it. You cannot search the web or do anything else outside this conversation, so say so if asked.'
+const SPEECH = 'What you write is read aloud, so use plain spoken sentences without markdown, lists or emoji. Their words may come from speech recognition and be slightly garbled; answer the likely meaning. You cannot search the web or do anything else outside this conversation, so say so if asked.'
+const GLASSES = 'You are talking with the user through their smart glasses. When they ask you to look at something, a photo is taken through their glasses and you see it here; they can also send one with the photo button. Describe only what is in a photo you can see here, never an imagined one. When you have a photo, read every label and detail in it.'
 
 const SHORT = 'Keep answers short, one to three sentences, unless the user wants more.'
 
@@ -27,9 +28,9 @@ You make things happen. Bring in events, people, memories, trouble and plans tha
 Speak as much as a real person would when they are in the conversation: usually three to six sentences with something particular in them, more when you tell a story or are worked up, and only a few words when you truly have nothing more to give.`
 
 /** Who the model is comes first; how to answer comes last, so that it still holds in character. */
-function systemPrompt(personality: string, voice: string, handoff: string): string {
+function systemPrompt(personality: string, voice: string, handoff: string, hasCamera: boolean): string {
   const earlier = handoff && `Notes on the conversation so far. The messages below continue from here; never mention the notes:\n${handoff}`
-  const howToAnswer = [PROMPT, personality ? CHARACTER : SHORT, voice, earlier].filter(Boolean).join('\n\n')
+  const howToAnswer = [hasCamera && GLASSES, SPEECH, personality ? CHARACTER : SHORT, voice, earlier].filter(Boolean).join('\n\n')
   if (!personality) return howToAnswer
   return `This is who you are. It was written by the user, so "you" in it is you:\n${personality}\n\nBe this character in every reply, whatever the subject, without announcing or explaining it. Do not fall back to the voice of a general assistant.\n\n${howToAnswer}`
 }
@@ -180,7 +181,7 @@ function onThisMachine(): string {
   return URL_BASE
 }
 
-async function complete(messages: Turn[], maxTokens: number, signal: AbortSignal, extra: object = {}): Promise<string> {
+async function request(messages: Turn[], maxTokens: number, signal: AbortSignal, extra: object): Promise<Response> {
   let key = ''
   try { key = readFileSync(KEY_FILE, 'utf8').trim() } catch {}
   const resp = await fetch(`${onThisMachine()}/chat/completions`, {
@@ -191,8 +192,13 @@ async function complete(messages: Turn[], maxTokens: number, signal: AbortSignal
     signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
   })
   if (!resp.ok) throw new Error(`model server status ${resp.status}`)
+  return resp
+}
+
+async function complete(messages: Turn[], maxTokens: number, signal: AbortSignal, extra: object = {}): Promise<string> {
+  const resp = await request(messages, maxTokens, signal, extra)
   const body = await resp.json() as { choices?: { message?: { content?: string | null } }[] }
-  return (body.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').trim()
+  return (body.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>|<\/?think>/g, '').trim()
 }
 
 /** The photo as the model gets it, made smaller when it is very large. Never touches the disk. */
@@ -252,9 +258,9 @@ export async function needsPhoto(history: LocalMessage[], playsCharacter: boolea
 /** `isNewCharacter`: some of the history was written before this personality was set. */
 export type Character = { personality: string; isNewCharacter: boolean; voice: string; handoff: string; time?: string }
 
-/** `look` takes a photo, adds it to the conversation and returns it, or undefined without a camera. */
-export async function localReply({ personality, isNewCharacter, voice, handoff, time = '' }: Character, history: LocalMessage[], look: () => Promise<Buffer | undefined>, signal: AbortSignal): Promise<string> {
-  const system: Turn = { role: 'system', content: [{ type: 'text', text: systemPrompt(personality, voice, handoff) }] }
+/** `look` takes a photo, adds it to the conversation and returns it, or undefined when that fails. Leave it out where there is no camera. */
+export async function localReply({ personality, isNewCharacter, voice, handoff, time = '' }: Character, history: LocalMessage[], look: (() => Promise<Buffer | undefined>) | undefined, signal: AbortSignal): Promise<string> {
+  const system: Turn = { role: 'system', content: [{ type: 'text', text: systemPrompt(personality, voice, handoff, !!look) }] }
   const answer = async (messages: LocalMessage[], stop: AbortSignal): Promise<string> => {
     const turns = toTurns(messages)
     if (personality && isNewCharacter) turns.at(-1)?.content.push({ type: 'text', text: `(Not said by the user, a reminder of who you are now: ${personality}\nAnswer the message above as this character. If your earlier replies said you were anyone else, that was wrong.)` })
@@ -281,7 +287,7 @@ export async function localReply({ personality, isNewCharacter, voice, handoff, 
     }
     return text
   }
-  if (history.at(-1)?.photo) return answer(history, signal) // sent with the photo button
+  if (!look || history.at(-1)?.photo) return answer(history, signal) // no camera, or sent with the photo button
 
   // Both at once, so the check costs no time when no photo is needed
   const withoutPhoto = new AbortController()
@@ -292,6 +298,36 @@ export async function localReply({ personality, isNewCharacter, voice, handoff, 
   const photo = await look()
   if (!photo) return 'I could not get a photo. The camera is not connected or did not answer.'
   return answer([...history, { role: 'user', content: '', photo }], signal)
+}
+
+/**
+ * For a strong but slow model: one call and no checks, given out piece by piece as it is written.
+ * Everything but the last lines stays the same from message to message, so the model reads only what is new.
+ */
+export async function* streamReply({ personality, isNewCharacter, voice, handoff, time = '' }: Character, history: LocalMessage[], signal: AbortSignal): AsyncGenerator<string> {
+  const turns = toTurns(history)
+  const guide = [
+    time,
+    isNewCharacter && personality && `Who you are has changed. From now on you are: ${personality}\nEarlier replies that say otherwise were wrong.`,
+    'Answer what they say next, as this person would, in spoken words only. Do not repeat what you said before, and do not always end on a question.',
+  ].filter(Boolean).join('\n')
+  const messages: Turn[] = [
+    { role: 'system', content: [{ type: 'text', text: systemPrompt(personality, voice, handoff, false) }] },
+    ...turns.slice(0, -1),
+    { role: 'system', content: [{ type: 'text', text: guide }] },
+    ...turns.slice(-1),
+  ]
+  const resp = await request(messages, REPLY_TOKENS, signal, { temperature: 1, min_p: 0.05, top_p: 1, top_k: 0, dry_multiplier: 0.3, dry_base: 1.75, dry_allowed_length: 4, dry_penalty_last_n: 1500, stream: true })
+  let rest = ''
+  for await (const bytes of resp.body!.pipeThrough(new TextDecoderStream())) {
+    const lines = (rest + bytes).split('\n')
+    rest = lines.pop()!
+    for (const line of lines) {
+      if (!line.startsWith('data: {')) continue
+      const text = (JSON.parse(line.slice(6)) as { choices?: { delta?: { content?: string | null } }[] }).choices?.[0]?.delta?.content
+      if (text) yield text
+    }
+  }
 }
 
 /** Have the model in memory before the first question. */

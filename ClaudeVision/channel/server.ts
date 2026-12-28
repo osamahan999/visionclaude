@@ -15,7 +15,7 @@ import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 import { music, onSpotifyClosed, type MusicRequest } from './spotify'
 import { localReply, loadLocalModel, writeHandoff, HANDOFF_AFTER, HANDOFF_KEEPS, LOCAL_MODEL, type LocalMessage } from './local'
-import { transcribe, MAX_AUDIO_BYTES } from './speech'
+import { transcribe, warmUpSpeech, MAX_AUDIO_BYTES } from './speech'
 import { classify, warmUp, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -1207,6 +1207,7 @@ Bun.serve({
     open: ws => {
       clients.add(ws)
       log(`phone connected (${clients.size} total)`)
+      warmUpSpeech()
       const conversation = currentConversation()
       ws.send(JSON.stringify({ type: 'status', status: 'connected' }))
       ws.send(JSON.stringify({ type: 'conversation', id: conversation.id, title: conversation.title }))
