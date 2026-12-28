@@ -195,9 +195,8 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
     // MARK: - Send Messages
 
     /// Send text + optional image via WebSocket (channel mode)
-    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil, voice: String? = nil, lastReplyUnheard: Bool = false) {
+    func sendMessage(text: String, image: Data? = nil, source: String = "iphone", mode modeNote: String? = nil, lastReplyUnheard: Bool = false) {
         guard mode == .channel else {
-            if PrivateMode.isOn { return }
             // Fallback to REST
             Task { try? await chatREST(text: text, images: image.map { [$0] } ?? []) }
             return
@@ -217,10 +216,6 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
         }
         if lastReplyUnheard {
             payload["unheard"] = true
-        }
-        if PrivateMode.isOn {
-            payload["voice"] = voice // the private model gets no mode, only this
-            payload["private"] = true // the server drops it if it is not in private mode itself
         }
 
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
@@ -349,21 +344,6 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
 
     func selectConversation(id: String) async throws -> ConversationListResponse {
         try await conversationCall("/conversations/select", body: ["id": id])
-    }
-
-    /// Switch to the private model on the server (on) or back to Claude (off).
-    func setPrivate(_ on: Bool) async throws -> ConversationListResponse {
-        try await conversationCall("/conversations/local", body: ["on": on ? "true" : "false"])
-    }
-
-    /// Who the private model is in every conversation. It is kept on the home server only.
-    func personality() async throws -> String {
-        struct Response: Decodable { let text: String }
-        return try JSONDecoder().decode(Response.self, from: try await serverCall("/local/personality")).text
-    }
-
-    func setPersonality(_ text: String) async throws {
-        _ = try await serverCall("/local/personality", body: ["text": text])
     }
 
     /// Have the home server write down what was said. Nil if it cannot; the sound goes nowhere else.

@@ -118,11 +118,6 @@ struct ContentView: View {
                     Circle()
                         .fill(viewModel.isConnected ? Color.green : Color.red)
                         .frame(width: 6, height: 6)
-                    if viewModel.isPrivate {
-                        Label("Private", systemImage: "lock.fill")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundStyle(Color.green)
-                    }
                     Text(statusLine)
                         .font(.system(size: 11))
                         .foregroundStyle(Theme.secondary)
@@ -183,7 +178,7 @@ struct ContentView: View {
 
     private var composer: some View {
         VStack(alignment: .leading, spacing: 10) {
-            TextField(viewModel.isPrivate ? "Message" : "Reply to Claude", text: $textInput, axis: .vertical)
+            TextField("Reply to Claude", text: $textInput, axis: .vertical)
                 .lineLimit(1...5)
                 .font(.system(size: 17))
                 .foregroundStyle(Theme.text)

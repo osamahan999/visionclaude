@@ -631,15 +631,6 @@ struct SettingsView: View {
                     .tint(accentColor)
                 }
 
-                HStack(spacing: 14) {
-                    settingIcon("lock.fill", color: .cyan)
-                    Toggle("Use in private chats", isOn: Binding(
-                        get: { config.elevenLabsInPrivate != false },
-                        set: { config.elevenLabsInPrivate = $0 }
-                    ))
-                    .tint(accentColor)
-                }
-
                 Button {
                     Task { await playElevenLabsSample() }
                 } label: {
@@ -661,7 +652,7 @@ struct SettingsView: View {
                 .textCase(nil)
                 .font(.subheadline.weight(.semibold))
         } footer: {
-            Text("Create a key at elevenlabs.io with access to Text to Speech and Voices (read). With a key, replies are sent to ElevenLabs to be spoken. That includes replies in private chats, unless you turn that off; what you say and your photos are not sent. Turn Expressive off for faster answers that use half as much of the allowance. When the monthly allowance runs out, the Apple voice takes over.")
+            Text("Create a key at elevenlabs.io with access to Text to Speech and Voices (read). With a key, replies are sent to ElevenLabs to be spoken; what you say and your photos are not sent. Turn Expressive off for faster answers that use half as much of the allowance. When the monthly allowance runs out, the Apple voice takes over.")
         }
     }
 

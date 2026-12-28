@@ -200,7 +200,6 @@ class SpeechManager: NSObject, ObservableObject {
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId = ClaudeConfig().elevenLabsVoiceId
     private var isExpressive = false
-    private var speaksPrivateReplies = false
     private var speechID = 0 // goes up when Claude starts or stops talking
     private var appleVoiceId: String?
 
@@ -229,9 +228,8 @@ class SpeechManager: NSObject, ObservableObject {
 
     // MARK: - Configuration
 
-    func configureElevenLabs(apiKey: String, voiceId: String? = nil, expressive: Bool, inPrivate: Bool) {
+    func configureElevenLabs(apiKey: String, voiceId: String? = nil, expressive: Bool) {
         isExpressive = expressive
-        speaksPrivateReplies = inPrivate
         if !apiKey.isEmpty {
             elevenLabsClient = ElevenLabsTTSClient(apiKey: apiKey)
             if let voiceId { elevenLabsVoiceId = voiceId }
@@ -276,11 +274,6 @@ class SpeechManager: NSObject, ObservableObject {
     // MARK: - STT (Apple Speech — on-device)
 
     func startListening() throws {
-        if PrivateMode.isOn, speechRecognizer?.supportsOnDeviceRecognition != true {
-            throw NSError(domain: "SpeechManager", code: -2, userInfo: [
-                NSLocalizedDescriptionKey: "This iPhone has no on-device speech recognition for English, so private mode cannot listen",
-            ])
-        }
         // Stop any current speech first, then wait for audio session to settle
         if isSpeaking {
             stopSpeaking()
@@ -391,8 +384,7 @@ class SpeechManager: NSObject, ObservableObject {
         request.shouldReportPartialResults = true
         request.addsPunctuation = true
 
-        // In private mode never let Apple's servers hear it: without on-device recognition it fails instead
-        if PrivateMode.isOn || speechRecognizer?.supportsOnDeviceRecognition == true {
+        if speechRecognizer?.supportsOnDeviceRecognition == true {
             request.requiresOnDeviceRecognition = true
         }
 
@@ -713,7 +705,7 @@ class SpeechManager: NSObject, ObservableObject {
         isSpeaking = true
         speechID += 1
 
-        if let client = elevenLabsClient, !PrivateMode.isOn || speaksPrivateReplies {
+        if let client = elevenLabsClient {
             speakWithElevenLabs(client, text: text)
         } else {
             speakWithApple(text)

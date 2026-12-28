@@ -29,8 +29,7 @@ class SessionViewModel: ObservableObject {
             speechManager.configureElevenLabs(
                 apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
                 voiceId: config.elevenLabsVoiceId,
-                expressive: config.usesExpressiveVoice,
-                inPrivate: config.elevenLabsInPrivate != false
+                expressive: config.usesExpressiveVoice
             )
             speechManager.setVoice(config.elevenLabsVoiceId)
             speechManager.setAppleVoice(config.appleVoiceId)
@@ -53,8 +52,6 @@ class SessionViewModel: ObservableObject {
     @Published var conversations: [ConversationSummary] = []
     @Published var currentConversationId: String?
     @Published var currentConversationTitle: String = ""
-    /// Talking to the private model on the server instead of Claude.
-    @Published private(set) var isPrivate = PrivateMode.isOn
     @Published private(set) var isTakingPhoto = false
 
     // QR/Barcode toast
@@ -99,8 +96,7 @@ class SessionViewModel: ObservableObject {
         speechManager.configureElevenLabs(
             apiKey: config.usesElevenLabs ? config.elevenLabsAPIKey : "",
             voiceId: config.elevenLabsVoiceId,
-            expressive: config.usesExpressiveVoice,
-            inPrivate: config.elevenLabsInPrivate != false
+            expressive: config.usesExpressiveVoice
         )
         speechManager.setAppleVoice(config.appleVoiceId)
 
@@ -597,8 +593,7 @@ class SessionViewModel: ObservableObject {
 
     /// How to write for the voice that will read the reply, when it can act.
     private var voiceNote: String? {
-        guard config.usesExpressiveVoice, !PrivateMode.isOn || config.elevenLabsInPrivate != false else { return nil }
-        return VoiceTags.instructions
+        config.usesExpressiveVoice ? VoiceTags.instructions : nil
     }
 
     private func handleUserSpeech(_ text: String) async {
@@ -606,10 +601,6 @@ class SessionViewModel: ObservableObject {
         if StepAsidePhrase.matches(text) { stepAside(for: StepAsidePhrase.seconds); return }
         let isAddition = isProcessing
         guard !isAddition || bridge.mode == .channel else { return }
-        if PrivateMode.isOn, bridge.mode != .channel {
-            errorMessage = "Private mode needs the home server. Nothing was sent."
-            return
-        }
         if !isVoiceMode { // the mic button in the chat takes one message
             wantsListening = false
             speechManager.stopListening()
@@ -630,7 +621,7 @@ class SessionViewModel: ObservableObject {
         let source = activeFrameSource == .rayBan ? "rayban" : "iphone"
 
         if bridge.mode == .channel {
-            bridge.sendMessage(text: text, source: source, mode: mode, voice: voiceNote, lastReplyUnheard: lastReplyUnheard)
+            bridge.sendMessage(text: text, source: source, mode: mode, lastReplyUnheard: lastReplyUnheard)
             lastReplyUnheard = false
             keepListening()
             // Reply comes back via onReply callback — don't set isProcessing = false here
@@ -676,14 +667,12 @@ class SessionViewModel: ObservableObject {
         guard isConnected, !isTakingPhoto else { return }
         isTakingPhoto = true
         defer { isTakingPhoto = false }
-        let wasPrivate = PrivateMode.isOn
         guard let photo = await capturePhotoForLook() else {
             errorMessage = activeFrameSource == .rayBan
                 ? "No photo came from the glasses. Check that they are on and connected in Settings."
                 : "The phone camera is not ready."
             return
         }
-        guard wasPrivate == PrivateMode.isOn else { return } // switched while the photo was taken
         await sendPhoto(photo, text: text)
     }
 
@@ -713,7 +702,7 @@ class SessionViewModel: ObservableObject {
         transcript.append(TranscriptMessage(role: .photo, text: "", imageData: photo))
         state = .thinking
         let mode = modeNote
-        bridge.sendMessage(text: text, image: photo, source: "photo", mode: mode, voice: voiceNote, lastReplyUnheard: lastReplyUnheard)
+        bridge.sendMessage(text: text, image: photo, source: "photo", mode: mode, lastReplyUnheard: lastReplyUnheard)
         lastReplyUnheard = false
         keepListening()
     }
@@ -732,22 +721,11 @@ class SessionViewModel: ObservableObject {
 
     // MARK: - Conversations
 
-    private func apply(_ response: ConversationListResponse, leavingPrivate: Bool = false) {
+    private func apply(_ response: ConversationListResponse) {
         let current = response.conversations.first { $0.id == response.current }
-        let nowPrivate = current?.local == true
-        if PrivateMode.isOn && !nowPrivate && !leavingPrivate {
-            // Only the switch turns private mode off, so bring the server along instead
-            Task { await setPrivate(true) }
-            return
-        }
         conversations = response.conversations
         currentConversationId = response.current
         currentConversationTitle = current?.title ?? ""
-        if nowPrivate != PrivateMode.isOn {
-            speechManager.stopListening() // half a sentence must not go to the other model
-            PrivateMode.isOn = nowPrivate
-        }
-        isPrivate = nowPrivate
         if let messages = response.messages {
             transcript = messages.map { message in
                 switch message.role {
@@ -802,25 +780,6 @@ class SessionViewModel: ObservableObject {
         } catch {
             errorMessage = "Could not open that conversation"
         }
-    }
-
-    func setPrivate(_ on: Bool) async {
-        leaveCurrentExchange()
-        if on { PrivateMode.isOn = true } // from this moment, whatever the server answers
-        do {
-            apply(try await bridge.setPrivate(on), leavingPrivate: !on)
-        } catch {
-            isPrivate = PrivateMode.isOn
-            errorMessage = on ? "Private mode could not start on the server. Nothing you say is sent." : "Could not leave private mode"
-        }
-    }
-
-    func loadPersonality() async throws -> String {
-        try await bridge.personality()
-    }
-
-    func savePersonality(_ text: String) async throws {
-        try await bridge.setPersonality(text)
     }
 
     func setRemote(_ id: String, on: Bool) async {
