@@ -32,7 +32,11 @@ header h1{font-size:16px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text
 #log .problem{color:var(--hot)}
 .tools{display:flex;gap:2px;margin-left:-12px;color:var(--dim);font-size:14px}
 form{display:flex;gap:8px;align-items:flex-end;max-width:752px;width:100%;margin:0 auto;padding:10px 16px 18px}
-select{font:inherit;color:inherit;background:var(--side);border:1px solid var(--line);border-radius:10px;min-height:40px;padding:0 8px}
+#who{border:1px solid var(--line)}#who::after{content:' \25BE'}
+#voices{inset:56px 16px auto auto;width:210px;max-height:80vh;overflow-y:auto;border:1px solid var(--line);border-radius:14px;background:var(--bg);color:var(--ink);padding:8px}
+#voices p{margin:6px 10px 2px;color:var(--dim);font-size:14px}
+#voices div{display:flex;gap:4px;margin-bottom:2px}
+#voices .play{width:44px;padding:0;color:var(--hot)}#voices .pick{flex:1;text-align:left}
 textarea{font:inherit;color:inherit;background:var(--side);border:1px solid var(--line);border-radius:14px;padding:10px 14px;resize:none;width:100%}
 #text{height:46px;max-height:200px;field-sizing:content}
 form button{height:46px;background:var(--side);border:1px solid var(--line);flex:none}
@@ -53,7 +57,8 @@ dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 <main>
   <header>
     <h1 id="title"></h1>
-    <select id="who" aria-label="Whose voice"><optgroup label="Women"><option value="tara">Tara<option value="leah">Leah<option value="jess">Jess<option value="mia">Mia<option value="zoe">Zoe</optgroup><optgroup label="Men"><option value="leo">Leo<option value="dan">Dan<option value="zac">Zac</optgroup></select>
+    <button id="who" popovertarget="voices" aria-label="Choose a voice"></button>
+    <div id="voices" popover></div>
     <button id="voice" aria-pressed="false" title="Read replies aloud">Voice</button>
     <button id="edit">Personality</button>
     <button id="delete">Delete</button>
@@ -75,7 +80,7 @@ dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 {
 const $ = id => document.getElementById(id)
 let chat, busy = false, speaking = null, listening = null, handsFree = false
-let voiceOn = localStorage.voice === 'on'
+let voiceOn = localStorage.voice === 'on', who = localStorage.who ?? 'tara'
 
 const get = async path => { const r = await fetch(path); if (!r.ok) throw Error((await r.json()).error); return r.json() }
 const post = async (path, text, more) => {
@@ -168,9 +173,9 @@ async function undo() {
 }
 
 const PC_VOICE = 'http://localhost:8791/'
-async function soundOf(text) {
+async function soundOf(text, voice = who) {
   const headers = { 'content-type': 'application/json' }
-  let r = await fetch(PC_VOICE, { method: 'POST', headers, body: JSON.stringify({ text, voice: $('who').value }) }).catch(() => null)
+  let r = await fetch(PC_VOICE, { method: 'POST', headers, body: JSON.stringify({ text, voice }) }).catch(() => null)
   if (!r?.ok) r = await post('/voice', text)
   return r.status === 204 ? null : URL.createObjectURL(await r.blob())
 }
@@ -299,9 +304,39 @@ $('delete').onclick = async () => {
   await post(`/chats/${chat.id}/delete`)
   await open((await drawList())[0]?.id)
 }
-$('who').value = localStorage.who ?? 'tara'
-$('who').onchange = () => { localStorage.who = $('who').value; void trySound() }
-async function trySound() { quiet(); (speaking = new Speaker()).add('[chuckles] Hey. This is what I sound like.', true) }
+const VOICES = { Women: ['tara', 'leah', 'jess', 'mia', 'zoe'], Men: ['leo', 'dan', 'zac'] }
+const named = name => name[0].toUpperCase() + name.slice(1)
+const samples = {}
+let sample = null
+async function playSample(name, button) {
+  sample?.pause()
+  quiet()
+  button.disabled = true
+  try {
+    const url = await (samples[name] ??= soundOf("Hey, it's me.", name))
+    sample?.pause()
+    sample = new Audio(url)
+    await sample.play()
+  } catch { delete samples[name] }
+  button.disabled = false
+}
+function drawVoices() {
+  $('who').textContent = named(who)
+  $('voices').replaceChildren(...Object.entries(VOICES).flatMap(([group, names]) => [
+    Object.assign(document.createElement('p'), { textContent: group }),
+    ...names.map(name => {
+      const line = document.createElement('div')
+      const play = Object.assign(document.createElement('button'), { textContent: '\u25B6\uFE0E', className: 'play', ariaLabel: `Hear ${named(name)}` })
+      play.onclick = () => playSample(name, play)
+      const pick = Object.assign(document.createElement('button'), { textContent: named(name), className: 'pick' })
+      pick.setAttribute('aria-pressed', name === who)
+      pick.onclick = () => { who = localStorage.who = name; $('voices').hidePopover(); drawVoices() }
+      line.append(play, pick)
+      return line
+    }),
+  ]))
+}
+drawVoices()
 showVoice()
 get('/chats').then(({ chats }) => open((chats.find(c => c.id === localStorage.chat) ?? chats[0])?.id)).catch(error => $('log').append(row('problem', error.message)))
 }
