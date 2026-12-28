@@ -207,6 +207,15 @@ class SpeechManager: NSObject, ObservableObject {
     // Fallback TTS — Apple (if no ElevenLabs key)
     private let appleSynthesizer = AVSpeechSynthesizer()
 
+    /// Hears better than Apple's recognizer, which stays in charge of noticing when the user talks.
+    /// Gets a WAV file; returns nil when it is not available.
+    var transcribe: ((Data) async -> String?)?
+    private let recorder = UtteranceRecorder()
+    /// Started as soon as the user pauses, so the text is ready by the time the pause ends the message.
+    private var earlyTranscription: (voices: Int, task: Task<String?, Never>)?
+    private var earlyTimer: Timer?
+    private static let pauseBeforeTranscribing: TimeInterval = 0.8
+
     // Pause detection
     private var silenceTimer: Timer?
     private var pauseThreshold: TimeInterval = 2.5
@@ -321,7 +330,9 @@ class SpeechManager: NSObject, ObservableObject {
     /// Called once a second: closes the time to answer without the phrase, and keeps long waits
     /// fresh, because recognition stops by itself when it runs for too long.
     func maintainListening() {
-        guard isListening, interruptionDetector == nil, transcribedText.isEmpty else { return }
+        guard isListening, transcribedText.isEmpty else { return }
+        recorder.keepLast(seconds: 6)
+        guard interruptionDetector == nil else { return }
         if capture == .waiting || capture == .message { chooseCapture() }
         if capture == .waiting, Date().timeIntervalSince(recognitionStarted) > 45,
            Date().timeIntervalSince(lastHeard) > 3 {
@@ -356,10 +367,14 @@ class SpeechManager: NSObject, ObservableObject {
         }
 
         let meter = VoiceLevelMeter()
+        let recorder = recorder
+        recorder.start(sampleRate: recordingFormat.sampleRate)
         inputNode.installTap(onBus: 0, bufferSize: 2048, format: recordingFormat) { [weak self] buffer, _ in
             self?.recognitionRequest?.append(buffer)
+            let voice = meter.voice(in: buffer)
+            recorder.append(buffer, isVoice: voice != nil)
             // Thinking sounds ("hmm") often give no words, so the voice itself keeps the turn open
-            if let voice = meter.voice(in: buffer) {
+            if let voice {
                 Task { @MainActor in self?.voiceHeard(voice) }
             }
         }
@@ -510,6 +525,16 @@ class SpeechManager: NSObject, ObservableObject {
         }
     }
 
+    /// The same for the better transcription: nil when the phrase that must come first is not in it.
+    private func message(in text: String, capturedAs capture: Capture) -> String? {
+        switch capture {
+        case .waiting: return nil
+        case .message: return TriggerPhrase.isEnabled ? TriggerPhrase.withoutLeadingPhrase(text) : text
+        case .afterPhrase: return TriggerPhrase.message(in: text)
+        case .afterStop: return InterruptionDetector.messageAfterStop(in: text)
+        }
+    }
+
     /// Recognition stopped with an error. Send what was already heard instead of dropping it.
     private func recognitionFailed() {
         let text = transcribedText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -585,6 +610,8 @@ class SpeechManager: NSObject, ObservableObject {
             audioEngine.stop()
             audioEngine.inputNode.removeTap(onBus: 0)
         }
+        earlyTimer?.invalidate()
+        earlyTimer = nil
         recognitionRequest?.endAudio()
         recognitionRequest = nil
         recognitionTask?.cancel()
@@ -611,6 +638,23 @@ class SpeechManager: NSObject, ObservableObject {
         silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseBeforeSending, repeats: false) { [weak self] _ in
             Task { @MainActor in self?.handleSpeechPause() }
         }
+        earlyTimer?.invalidate()
+        earlyTimer = Timer.scheduledTimer(withTimeInterval: Self.pauseBeforeTranscribing, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isListening, !self.transcribedText.isEmpty else { return }
+                _ = self.transcription()
+            }
+        }
+    }
+
+    /// The transcription of everything said so far; the one already running if nothing was said since.
+    private func transcription() -> Task<String?, Never>? {
+        guard let transcribe, let recording = recorder.recording() else { return nil }
+        if let earlyTranscription, earlyTranscription.voices == recording.voices { return earlyTranscription.task }
+        earlyTranscription?.task.cancel()
+        let task = Task { await transcribe(recording.wav) }
+        earlyTranscription = (recording.voices, task)
+        return task
     }
 
     private func handleSpeechPause() {
@@ -628,12 +672,21 @@ class SpeechManager: NSObject, ObservableObject {
             waitForMessage()
             return
         }
+        let better = text.isEmpty ? nil : transcription()
+        earlyTranscription = nil
+        let heardAs = capture
         let onlyStopped = wasInterrupted && (text.isEmpty || InterruptionDetector.isOnlyStopCommand(text))
         stopListening()
         openUntil = nil
         if onlyStopped {
             transcribedText = ""
             openForMessage(seconds: Self.answerTime)
+        } else if let better {
+            Task {
+                let whole = await better.value ?? ""
+                let message = message(in: whole, capturedAs: heardAs)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                onSpeechPause?(message.isEmpty ? text : message)
+            }
         } else if !text.isEmpty {
             onSpeechPause?(text)
         }
@@ -757,6 +810,60 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
         Task { @MainActor in self.isSpeaking = false }
+    }
+}
+
+// MARK: - Recording
+
+/// The user's current message as sound, in memory only. Filled on the audio tap's thread.
+final class UtteranceRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [Int16] = []
+    private var sampleRate = 48_000
+    private var voices = 0
+    private static let longest = 60 // seconds
+
+    func start(sampleRate: Double) {
+        lock.withLock {
+            samples = []
+            voices = 0
+            self.sampleRate = Int(sampleRate)
+        }
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer, isVoice: Bool) {
+        guard let channel = buffer.floatChannelData?[0] else { return }
+        let new = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)).map { Int16(max(-1, min(1, $0)) * 32_767) }
+        lock.withLock {
+            samples += new
+            if isVoice { voices += 1 }
+            trim(to: Self.longest)
+        }
+    }
+
+    /// Forget what came before the user started talking.
+    func keepLast(seconds: Int) {
+        lock.withLock { trim(to: seconds) }
+    }
+
+    private func trim(to seconds: Int) {
+        let extra = samples.count - seconds * sampleRate
+        if extra > 0 { samples.removeFirst(extra) }
+    }
+
+    /// `voices` changes whenever more was said.
+    func recording() -> (wav: Data, voices: Int)? {
+        let (samples, sampleRate, voices) = lock.withLock { (self.samples, self.sampleRate, self.voices) }
+        guard samples.count > sampleRate / 4 else { return nil }
+        let bytes = samples.count * 2
+        var wav = Data()
+        func add<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { wav.append(contentsOf: $0) } }
+        wav.append(contentsOf: Array("RIFF".utf8)); add(UInt32(36 + bytes)); wav.append(contentsOf: Array("WAVEfmt ".utf8))
+        add(UInt32(16)); add(UInt16(1)); add(UInt16(1))
+        add(UInt32(sampleRate)); add(UInt32(sampleRate * 2)); add(UInt16(2)); add(UInt16(16))
+        wav.append(contentsOf: Array("data".utf8)); add(UInt32(bytes))
+        samples.withUnsafeBytes { wav.append(contentsOf: $0) }
+        return (wav, voices)
     }
 }
 

@@ -521,6 +521,7 @@ class SessionViewModel: ObservableObject {
             }
         }
 
+        speechManager.transcribe = { [weak self] wav in await self?.bridge.transcribe(wav) }
         speechManager.canInterrupt = { [weak self] in self?.wantsListening ?? false }
         speechManager.onInterrupted = { [weak self] in
             // The mic is already open and has the first words, so do not restart it

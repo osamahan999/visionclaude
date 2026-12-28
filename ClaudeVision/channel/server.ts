@@ -15,6 +15,7 @@ import { join, extname, basename } from 'path'
 import type { ServerWebSocket, Subprocess } from 'bun'
 import { music, onSpotifyClosed, type MusicRequest } from './spotify'
 import { localReply, loadLocalModel, writeHandoff, HANDOFF_AFTER, HANDOFF_KEEPS, LOCAL_MODEL, type LocalMessage } from './local'
+import { transcribe, MAX_AUDIO_BYTES } from './speech'
 import { classify, warmUp, FILTER_ENABLED, FILTER_MODEL, FILTER_THRESHOLD, type Verdict } from './filter'
 
 // ── Config ──────────────────────────────────────────────────────────────────
@@ -797,6 +798,15 @@ function characterID(): string {
   return Bun.hash(personality()).toString(36)
 }
 
+/** The time, and how long the user was away, so that the character can live in it. */
+function timeFor(history: StoredMessage[]): string {
+  const now = new Date().toLocaleString('en-US', { weekday: 'long', month: 'long', day: 'numeric', hour: 'numeric', minute: '2-digit' })
+  const last = history.at(-2)
+  const hours = last ? (Date.now() - Date.parse(last.ts)) / 3_600_000 : 0
+  const away = hours >= 36 ? `${Math.round(hours / 24)} days` : hours >= 1.5 ? `${Math.round(hours)} hours` : ''
+  return `For the user it is ${now}.${away && ` You last spoke ${away} ago; you have lived that time too, unless the story says otherwise.`} Mention this only if it matters.`
+}
+
 /** In a long private conversation, have the model write notes and go on from those. */
 async function handOffIfLong(conversation: Conversation) {
   const open = afterHandoff(conversation)
@@ -833,7 +843,7 @@ async function deliverLocally(conversation: Conversation, text: string, withPhot
     const character = characterID()
     if (!history.some(m => m.role === 'assistant')) conversation.character = character
     const isNewCharacter = !!personality() && conversation.character !== character
-    answer = await localReply({ personality: personality(), isNewCharacter, voice, handoff: conversation.handoff?.text ?? '' }, toLocal(history), () => lookPrivately(conversation), request.signal)
+    answer = await localReply({ personality: personality(), isNewCharacter, voice, handoff: conversation.handoff?.text ?? '', time: timeFor(history) }, toLocal(history), () => lookPrivately(conversation), request.signal)
     if (request.signal.aborted) return
     if (answer) remember(conversation, 'assistant', answer)
     log(`private: ${answer ? 'answered' : 'empty answer'} in ${Date.now() - started}ms`)
@@ -1117,6 +1127,15 @@ Bun.serve({
       const body = await req.json() as { on?: string | boolean }
       const conversation = switchLocal(body.on === true || body.on === 'true')
       return Response.json({ ...conversationList(), messages: conversation.messages })
+    }
+
+    if (path === '/transcribe' && req.method === 'POST') {
+      const audio = Buffer.from(await req.arrayBuffer())
+      if (!audio.length || audio.length > MAX_AUDIO_BYTES) return Response.json({ error: 'not a usable recording' }, { status: 400 })
+      const started = Date.now()
+      const text = await transcribe(audio, currentConversation().local ? personality() : '', req.signal)
+      log(text === null ? 'speech: no transcription' : `speech: ${Date.now() - started}ms`)
+      return text === null ? Response.json({ error: 'no transcription' }, { status: 503 }) : Response.json({ text }, { headers: { 'cache-control': 'no-store' } })
     }
 
     if (path === '/local/personality' && req.method === 'GET') {

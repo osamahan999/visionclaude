@@ -366,6 +366,22 @@ class ClaudeBridge: NSObject, ObservableObject, URLSessionWebSocketDelegate {
         _ = try await serverCall("/local/personality", body: ["text": text])
     }
 
+    /// Have the home server write down what was said. Nil if it cannot; the sound goes nowhere else.
+    func transcribe(_ wav: Data) async -> String? {
+        guard mode == .channel, let url = URL(string: "http://\(config.gatewayHost):\(config.gatewayPort)/transcribe") else { return nil }
+        struct Response: Decodable { let text: String }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 8
+        request.setValue("audio/wav", forHTTPHeaderField: "Content-Type")
+        if !config.channelToken.isEmpty {
+            request.setValue("Bearer \(config.channelToken)", forHTTPHeaderField: "Authorization")
+        }
+        guard let (data, response) = try? await URLSession.shared.upload(for: request, from: wav),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return try? JSONDecoder().decode(Response.self, from: data).text
+    }
+
     /// Hand a conversation to Remote Control (on) or take it back for the glasses (off).
     func setRemote(id: String, on: Bool) async throws -> ConversationListResponse {
         try await conversationCall("/conversations/remote", body: ["id": id, "on": on ? "true" : "false"])
