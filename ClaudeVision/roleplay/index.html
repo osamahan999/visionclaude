@@ -32,6 +32,7 @@ header h1{font-size:16px;margin:0;flex:1;white-space:nowrap;overflow:hidden;text
 #log .problem{color:var(--hot)}
 .tools{display:flex;gap:2px;margin-left:-12px;color:var(--dim);font-size:14px}
 form{display:flex;gap:8px;align-items:flex-end;max-width:752px;width:100%;margin:0 auto;padding:10px 16px 18px}
+select{font:inherit;color:inherit;background:var(--side);border:1px solid var(--line);border-radius:10px;min-height:40px;padding:0 8px}
 textarea{font:inherit;color:inherit;background:var(--side);border:1px solid var(--line);border-radius:14px;padding:10px 14px;resize:none;width:100%}
 #text{height:46px;max-height:200px;field-sizing:content}
 form button{height:46px;background:var(--side);border:1px solid var(--line);flex:none}
@@ -52,6 +53,7 @@ dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 <main>
   <header>
     <h1 id="title"></h1>
+    <select id="who" aria-label="Whose voice"><optgroup label="Women"><option value="tara">Tara<option value="leah">Leah<option value="jess">Jess<option value="mia">Mia<option value="zoe">Zoe</optgroup><optgroup label="Men"><option value="leo">Leo<option value="dan">Dan<option value="zac">Zac</optgroup></select>
     <button id="voice" aria-pressed="false" title="Read replies aloud">Voice</button>
     <button id="edit">Personality</button>
     <button id="delete">Delete</button>
@@ -76,8 +78,8 @@ let chat, busy = false, speaking = null, listening = null, handsFree = false
 let voiceOn = localStorage.voice === 'on'
 
 const get = async path => { const r = await fetch(path); if (!r.ok) throw Error((await r.json()).error); return r.json() }
-const post = async (path, text) => {
-  const r = await fetch(path, { method: 'POST', body: JSON.stringify({ text }) }).catch(() => { throw Error('The connection to beast is gone. Close this and start it again.') })
+const post = async (path, text, more) => {
+  const r = await fetch(path, { method: 'POST', body: JSON.stringify({ text, ...more }) }).catch(() => { throw Error('The connection to beast is gone. Close this and start it again.') })
   if (!r.ok) throw Error((await r.json().catch(() => ({}))).error ?? 'That did not work.')
   return r
 }
@@ -136,20 +138,22 @@ async function answer(action, text) {
   draw(line)
   let problem
   try {
-    const reader = (await post(`/chats/${chat.id}/${action}`, text)).body.pipeThrough(new TextDecoderStream()).getReader()
+    const reader = (await post(`/chats/${chat.id}/${action}`, text, { aloud: voiceOn })).body.pipeThrough(new TextDecoderStream()).getReader()
     let reply = ''
+    const speaker = voiceOn ? speaking = new Speaker() : null
     for (let piece; !(piece = await reader.read()).done;) {
       reply += piece.value
+      speaker?.add(reply)
       const next = row('assistant', reply), log = $('log'), atEnd = log.scrollHeight - log.scrollTop - log.clientHeight < 80
       line.replaceWith(next)
       line = next
       if (atEnd) log.scrollTop = log.scrollHeight
     }
+    speaker?.add(reply, true)
     reply = reply.trim()
     chat.messages.push({ role: 'assistant', content: reply })
     if (chat.title === 'New chat') chat.title = text.slice(0, 48)
-    if (voiceOn) void speak(reply)
-    else if (handsFree) void listen()
+    if (!speaker && handsFree) { busy = false; void listen() }
   } catch (error) { problem = row('problem', error.message) }
   busy = false
   draw(problem)
@@ -163,15 +167,41 @@ async function undo() {
   $('text').focus()
 }
 
-function quiet() { speaking?.pause(); speaking = null }
-async function speak(text) {
-  try {
-    const sound = await (await post('/voice', text)).blob()
-    const player = speaking = new Audio(URL.createObjectURL(sound))
-    player.onended = () => { if (speaking === player) { speaking = null; if (handsFree) void listen() } }
-    await player.play()
-  } catch (error) { $('log').append(row('problem', error.message)) }
+const PC_VOICE = 'http://localhost:8791/'
+async function soundOf(text) {
+  const headers = { 'content-type': 'application/json' }
+  let r = await fetch(PC_VOICE, { method: 'POST', headers, body: JSON.stringify({ text, voice: $('who').value }) }).catch(() => null)
+  if (!r?.ok) r = await post('/voice', text)
+  return r.status === 204 ? null : URL.createObjectURL(await r.blob())
 }
+/** Speaks a reply while it is still being written, a sentence or two at a time. */
+class Speaker {
+  sounds = []; used = 0; ended = false; stopped = false; player = null
+  add(text, ended = false) {
+    for (const part of text.slice(this.used).matchAll(/[^]{40,}?[.!?…]["”)]*(?=\s)/g)) this.say(part[0])
+    if (ended) { this.say(text.slice(this.used)); this.ended = true }
+    void this.play()
+  }
+  say(part) {
+    this.used += part.length
+    if (/[\p{L}\p{N}\[]/u.test(part)) this.sounds.push(soundOf(part.trim()).catch(() => null))
+  }
+  async play() {
+    if (this.busy) return
+    this.busy = true
+    while (this.sounds.length && !this.stopped) {
+      const url = await this.sounds.shift()
+      if (!url || this.stopped) continue
+      this.player = new Audio(url)
+      await new Promise(done => { this.done = done; this.player.onended = this.player.onerror = done; this.player.play().catch(done) })
+      URL.revokeObjectURL(url)
+    }
+    this.busy = false
+    if (this.ended && !this.stopped && speaking === this) { speaking = null; if (handsFree) void listen() }
+  }
+  stop() { this.stopped = true; this.player?.pause(); this.done?.() }
+}
+function quiet() { speaking?.stop(); speaking = null }
 
 const PAUSE = 1300, LONGEST = 60000
 async function listen() {
@@ -246,6 +276,9 @@ $('delete').onclick = async () => {
   await post(`/chats/${chat.id}/delete`)
   await open((await drawList())[0]?.id)
 }
+$('who').value = localStorage.who ?? 'tara'
+$('who').onchange = () => { localStorage.who = $('who').value; void trySound() }
+async function trySound() { quiet(); (speaking = new Speaker()).add('[chuckles] Hey. This is what I sound like.', true) }
 showVoice()
 get('/chats').then(({ chats }) => open((chats.find(c => c.id === localStorage.chat) ?? chats[0])?.id)).catch(error => $('log').append(row('problem', error.message)))
 }

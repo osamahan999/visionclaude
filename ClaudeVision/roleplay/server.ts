@@ -16,6 +16,7 @@ const FOLDER = process.env.ROLEPLAY_DIR ?? join(homedir(), '.local', 'share', 'r
 const FILE = join(FOLDER, 'chats.json')
 const GLASSES_PERSONALITY = join(homedir(), '.claude', 'channels', 'visionclaude', 'local-personality.txt')
 const VOICE_URL = process.env.ROLEPLAY_VOICE_URL ?? 'http://127.0.0.1:18791/tts'
+const SOUNDS = 'Your words are spoken by a voice that can also make sounds. Where one comes naturally, write it in square brackets: [laughs], [chuckles], [sighs], [gasps], [groans], [coughs], [sniffles] or [yawns]. Spell out other sounds the way a person makes them, like "Mmm", "Ugh" or "Aah!". Most replies need one or none.'
 const MAX_PERSONALITY_CHARACTERS = 8000
 const HANDOFF_AFTER = 60
 const HANDOFF_KEEPS = 16
@@ -48,7 +49,7 @@ function timeFor(chat: Chat): string {
   return `For the user it is ${now}.${away && ` You last spoke ${away} ago; you have lived that time too, unless the story says otherwise.`} Mention this only if it matters.`
 }
 
-async function* reply(chat: Chat): AsyncGenerator<string> {
+async function* reply(chat: Chat, aloud: boolean): AsyncGenerator<string> {
   stopHandoff()
   replying.get(chat.id)?.abort()
   const request = new AbortController()
@@ -60,7 +61,7 @@ async function* reply(chat: Chat): AsyncGenerator<string> {
     for await (const piece of streamReply({
       personality: chat.personality,
       isNewCharacter: chat.character !== chat.personality,
-      voice: '',
+      voice: aloud ? SOUNDS : '',
       handoff: chat.handoff?.text ?? '',
       time: timeFor(chat),
     }, history, request.signal)) {
@@ -122,8 +123,8 @@ const found = (id: string) => store.chats.find(chat => chat.id === id)
 const missing = () => Response.json({ error: 'This chat no longer exists.' }, { status: 404 })
 
 /** The reply as it is written. A failure before the first word is an error, a later one cuts the stream. */
-async function answer(chat: Chat): Promise<Response> {
-  const pieces = reply(chat)
+async function answer(chat: Chat, aloud: boolean): Promise<Response> {
+  const pieces = reply(chat, aloud)
   const first = await pieces.next().catch(() => undefined)
   if (!first || first.done) return Response.json({ error: 'The model did not answer. Try again.' }, { status: 502 })
   return new Response(async function* () {
@@ -163,7 +164,7 @@ Bun.serve({
       const text = await transcribe(Buffer.from(await req.arrayBuffer()), found(id)?.personality ?? '', req.signal)
       return text === null ? Response.json({ error: 'Your voice could not be written down. Try again.' }, { status: 502 }) : Response.json({ text })
     }
-    const body = await req.json().catch(() => ({})) as { text?: string }
+    const body = await req.json().catch(() => ({})) as { text?: string; aloud?: boolean }
     const text = typeof body.text === 'string' ? body.text.trim() : ''
 
     if (area === 'voice') {
@@ -187,13 +188,13 @@ Bun.serve({
       if (!chat.messages.length) chat.title = text.slice(0, 48)
       chat.messages.push({ role: 'user', content: text })
       save()
-      return answer(chat)
+      return answer(chat, body.aloud === true)
     }
     if (action === 'again') {
       const last = chat.messages.findLastIndex(message => message.role === 'user')
       if (last < 0) return missing()
       takeBack(chat, last + 1)
-      return answer(chat)
+      return answer(chat, body.aloud === true)
     }
     if (action === 'undo') {
       const last = chat.messages.findLastIndex(message => message.role === 'user')
