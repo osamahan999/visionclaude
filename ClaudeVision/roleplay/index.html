@@ -65,7 +65,7 @@ dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
   </header>
   <div id="log" aria-live="polite"></div>
   <form id="form">
-    <button type="button" id="mic" aria-pressed="false" title="Talk; it sends when you pause">Talk</button>
+    <button type="button" id="mic" aria-pressed="false" title="Speak your message, then press Send">Talk</button>
     <textarea id="text" rows="1" placeholder="Say something" aria-label="Your message"></textarea>
     <button id="send">Send</button>
   </form>
@@ -79,7 +79,7 @@ dialog div{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
 <script>
 {
 const $ = id => document.getElementById(id)
-let chat, busy = false, speaking = null, listening = null, handsFree = false
+let chat, busy = false, speaking = null
 let voiceOn = localStorage.voice === 'on', who = localStorage.who ?? 'tara'
 
 const get = async path => { const r = await fetch(path); if (!r.ok) throw Error((await r.json()).error); return r.json() }
@@ -108,12 +108,11 @@ function draw(extra) {
   if (chat.messages.length && !busy) {
     const tools = document.createElement('div')
     tools.className = 'tools'
-    tools.append(tool('Try again', () => answer('again')), tool('Take back', undo))
+    tools.append(tool('Try again', () => { replying = answer('again') }), tool('Take back', undo))
     $('log').append(tools)
   }
   if (extra) $('log').append(extra)
   $('log').scrollTop = $('log').scrollHeight
-  $('send').disabled = busy
 }
 async function drawList() {
   const { chats } = await get('/chats')
@@ -143,9 +142,9 @@ async function answer(action, text) {
   draw(line)
   let problem
   try {
+    const speaker = voiceOn ? speaking = new Speaker() : null
     const reader = (await post(`/chats/${chat.id}/${action}`, text, { aloud: voiceOn })).body.pipeThrough(new TextDecoderStream()).getReader()
     let reply = ''
-    const speaker = voiceOn ? speaking = new Speaker() : null
     for (let piece; !(piece = await reader.read()).done;) {
       reply += piece.value
       speaker?.add(reply)
@@ -158,7 +157,6 @@ async function answer(action, text) {
     reply = reply.trim()
     chat.messages.push({ role: 'assistant', content: reply })
     if (chat.title === 'New chat') chat.title = text.slice(0, 48)
-    if (!speaker && handsFree) { busy = false; void listen() }
   } catch (error) { problem = row('problem', error.message) }
   busy = false
   draw(problem)
@@ -183,6 +181,7 @@ async function soundOf(text, voice = who) {
 class Speaker {
   sounds = []; used = 0; ended = false; stopped = false; player = null
   add(text, ended = false) {
+    if (this.stopped) return
     for (const part of text.slice(this.used).matchAll(this.used ? /[^]{40,}?[.!?…]["”)]*(?=\s)/g : /[^]{12,}?[.!?…]["”)]*(?=\s)/g)) this.say(part[0])
     if (ended) { this.say(text.slice(this.used)); this.ended = true }
     void this.play()
@@ -202,90 +201,123 @@ class Speaker {
       URL.revokeObjectURL(url)
     }
     this.busy = false
-    if (this.ended && !this.stopped && speaking === this) { speaking = null; if (handsFree) void listen() }
+    if (this.ended && !this.stopped && speaking === this) speaking = null
   }
   stop() { this.stopped = true; this.player?.pause(); this.done?.() }
 }
 function quiet() { speaking?.stop(); speaking = null }
 
-const PAUSE = 1100, SOON = 500, REFRESH = 1200, LONGEST = 90000
-let mic = null, heard = ''
+const PAUSE = 900, SOON = 400, REFRESH = 1200, LONGEST = 27000, SILENCE = 15000
 async function transcribe(parts) {
   const r = await fetch('/transcribe/' + chat.id, { method: 'POST', body: new Blob(parts) })
   const { text, error } = await r.json()
   if (error) throw Error(error)
   return text
 }
-function show(words) {
-  if ($('text').value !== heard) return // something was typed meanwhile
-  $('text').value = heard = words
+/** Writes down what is said until it is finished; every pause ends a piece, so that long speech stays quick to write down. */
+class Dictation {
+  live = ''; work = Promise.resolve(); waiting = 0; ended = false
+  async start() {
+    this.mic = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } })
+    if (this.ended) return this.close()
+    this.audio = new AudioContext()
+    this.meter = this.audio.createAnalyser()
+    this.audio.createMediaStreamSource(this.mic).connect(this.meter)
+    this.wave = new Float32Array(this.meter.fftSize)
+    this.floor = .004
+    this.piece = this.record()
+    this.timer = setInterval(() => this.hear(), 50)
+  }
+  record() {
+    const recorder = new MediaRecorder(this.mic), parts = [], now = Date.now()
+    recorder.ondataavailable = e => parts.push(e.data)
+    recorder.start(100)
+    return { recorder, parts, voiced: 0, started: now, last: now, guess: { at: 0 } }
+  }
+  hear() {
+    this.meter.getFloatTimeDomainData(this.wave)
+    const level = Math.sqrt(this.wave.reduce((sum, x) => sum + x * x, 0) / this.wave.length), now = Date.now(), piece = this.piece
+    if (level > Math.max(this.floor * 3, .01)) { piece.voiced++; piece.last = now }
+    else this.floor += (level - this.floor) * .05
+    if (piece.voiced <= 4) { if (now - piece.started > SILENCE) { piece.recorder.stop(); this.piece = this.record() } return }
+    if (now - piece.last > PAUSE || now - piece.started > LONGEST) { this.piece = this.record(); return this.write(piece) }
+    const { at } = piece.guess
+    if (!this.waiting && (now - piece.last > SOON ? at < piece.last + SOON : now - Math.max(at, piece.started) > REFRESH)) this.guess(piece)
+  }
+  queue(job) {
+    this.waiting++
+    this.work = this.work.then(job).catch(error => $('log').append(row('problem', error.message))).finally(() => { this.waiting-- })
+  }
+  guess(piece) {
+    const guess = piece.guess = { at: Date.now() }, parts = [...piece.parts]
+    this.queue(async () => { guess.text = await transcribe(parts); this.show(guess.text) })
+  }
+  write(piece) {
+    const stopped = new Promise(done => { piece.recorder.onstop = done })
+    piece.recorder.stop()
+    this.queue(async () => {
+      await stopped
+      const { at, text } = piece.guess
+      this.show(at >= piece.last + SOON && text !== undefined ? text : await transcribe(piece.parts))
+      this.live = ''
+    })
+  }
+  /** The words of this piece stand at the end of the box, unless they were edited there. */
+  show(words) {
+    const box = $('text')
+    if (!box.value.endsWith(this.live)) return
+    const before = box.value.slice(0, box.value.length - this.live.length)
+    this.live = words && (before && !/\s$/.test(before) ? ' ' : '') + words
+    box.value = before + this.live
+    box.scrollTop = box.scrollHeight
+  }
+  close() { this.mic?.getTracks().forEach(track => track.stop()) }
+  async finish() {
+    this.ended = true
+    clearInterval(this.timer)
+    if (this.piece?.voiced > 4) this.write(this.piece)
+    else if (this.piece) this.piece.recorder.stop()
+    this.close()
+    void this.audio?.close()
+    await this.work
+  }
 }
-/** Records until a pause, showing the words so far. One microphone stream serves the whole conversation. */
-async function listen() {
-  if (listening || busy) return
+let dictation = null, replying = Promise.resolve(), sending = false
+function showTalk(on) {
+  $('mic').setAttribute('aria-pressed', on)
+  $('mic').textContent = on ? 'Stop' : 'Talk'
+  $('text').placeholder = on ? 'Listening…' : 'Say something'
+}
+async function stopTalking() {
+  const ending = dictation
+  dictation = null
+  showTalk(false)
+  await ending?.finish()
+}
+$('mic').onclick = async () => {
+  if (dictation) return stopTalking()
   quiet()
-  try { mic ??= await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } }) }
-  catch { stopTalking(); return draw(row('problem', 'The browser may not use your microphone. Allow it next to the address.')) }
-  if (!handsFree) return closeMic()
-  const recorder = new MediaRecorder(mic), parts = [], audio = new AudioContext(), meter = audio.createAnalyser()
-  audio.createMediaStreamSource(mic).connect(meter)
-  const wave = new Float32Array(meter.fftSize), started = Date.now()
-  let floor = .004, voiced = 0, last = started, guess = { at: 0, text: null }, guessing = false
-  $('text').placeholder = 'Listening…'
-  heard = $('text').value
-  const guessNow = () => {
-    guessing = true
-    const mine = guess = { at: Date.now(), text: transcribe([...parts]) }
-    mine.text.then(words => { if (listening === recorder && words) show(words) }, () => {}).finally(() => { guessing = false })
+  const mine = dictation = new Dictation()
+  showTalk(true)
+  try { await mine.start() } catch {
+    if (dictation === mine) { dictation = null; showTalk(false) }
+    $('log').append(row('problem', 'The browser may not use your microphone. Allow it next to the address.'))
   }
-  recorder.ondataavailable = e => parts.push(e.data)
-  const timer = setInterval(() => {
-    meter.getFloatTimeDomainData(wave)
-    const level = Math.sqrt(wave.reduce((sum, x) => sum + x * x, 0) / wave.length), now = Date.now()
-    if (level > Math.max(floor * 3, .01)) { voiced++; last = now }
-    else floor += (level - floor) * .05
-    if (voiced > 4 && !guessing && (now - last > SOON ? guess.at < last + SOON : now - guess.at > REFRESH)) guessNow()
-    if (voiced > 4 && now - last > PAUSE || now - started > LONGEST) recorder.stop()
-  }, 50)
-  recorder.onstop = async () => {
-    clearInterval(timer); void audio.close(); listening = null
-    $('text').placeholder = 'Say something'
-    if (!handsFree) return
-    if (voiced <= 4) return void listen()
-    try {
-      const text = guess.at >= last + SOON ? await guess.text : await transcribe(parts)
-      show('')
-      heard = ''
-      if (text && handsFree) await answer('say', text); else if (handsFree) void listen()
-    } catch (error) { stopTalking(); draw(row('problem', error.message)) }
-  }
-  listening = recorder
-  recorder.start(100)
-}
-function closeMic() { mic?.getTracks().forEach(track => track.stop()); mic = null }
-function stopTalking() {
-  handsFree = false
-  $('mic').setAttribute('aria-pressed', false)
-  $('mic').textContent = 'Talk'
-  if (listening) listening.stop()
-  closeMic()
-}
-$('mic').onclick = () => {
-  if (handsFree) return stopTalking()
-  handsFree = true
-  $('mic').setAttribute('aria-pressed', true)
-  $('mic').textContent = 'Stop'
-  void listen()
 }
 
-$('form').onsubmit = e => {
+$('form').onsubmit = async e => {
   e.preventDefault()
+  if (sending) return
+  sending = true
+  $('send').disabled = true
+  await stopTalking()
+  await replying
   const text = $('text').value.trim()
-  if (!text || busy) return
-  if (listening && text === heard.trim()) return listening.stop() // spoken: send it now
-  if (listening) stopTalking()
+  sending = false
+  $('send').disabled = false
+  if (!text) return
   $('text').value = ''
-  void answer('say', text)
+  replying = answer('say', text)
 }
 $('text').onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('form').requestSubmit() } }
 const showVoice = () => $('voice').setAttribute('aria-pressed', voiceOn)
